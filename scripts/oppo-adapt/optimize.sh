@@ -1,5 +1,6 @@
 #!/bin/sh
-# 系统优化（安全版）：借鉴 OPPO/SD8E/Puar/UniXNU 的省电与后台治理思路，
+# 系统优化（安全版，小米平板 6S Pro）：借鉴 SD8E/Puar/UniXNU 等项目的省电与后台治理思路，
+# 本目录名为历史兼容路径保留，内容是小米适配。
 # 只用 macOS 公开 defaults/pmset，不改频率/温度/动画/Dock（负优化已撤销）。
 # 用法: optimize.sh [status|apply|revert]
 set -u

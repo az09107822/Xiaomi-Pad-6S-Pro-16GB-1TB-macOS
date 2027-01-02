@@ -1,7 +1,8 @@
 #!/bin/sh
 # Dock 优化（安全版）：顶一下各项目方案——
 #  UniXNU 官方 #357/#366：放大卡顿根因是显示驱动光标快路径缺失，
-#  官方 workaround 是关放大；OPPO smallscreen tilesize=48。
+#  官方 workaround 是关放大；小屏 tilesize=48 触控好点。
+# 本目录名为历史兼容路径保留，内容是小米适配。
 # 只用公开 defaults，可开关可恢复，apply 前备份原值，revert 精确还原。
 # 不改动画时长/频率/温度参数（负优化不加）。
 # 用法: dock.sh [status|apply|revert|toggle]
@@ -31,7 +32,7 @@ if [ "$cmd" = apply ]; then
     defaults write "$B" backed-up -bool true
   fi
   defaults write "$D" magnification -bool false   # 官方#357 workaround：关放大减卡顿
-  defaults write "$D" tilesize -int 48            # OPPO smallscreen 尺寸，触控好点不挤
+  defaults write "$D" tilesize -int 48            # 小米小屏尺寸，触控好点不挤
   defaults write "$D" largesize -int 48           # 放大关时无副作用，防误开跳变
   defaults write "$D" launchanim -bool false      # 关打开应用弹跳动画，减重绘
   defaults write "$D" show-recents -bool false    # 关最近使用区，减图标重绘
