@@ -6,7 +6,8 @@
 # /private/var/vm（或 /System/Volumes/VM 卷）建 swapfile，用完自动回收。
 # 不要手动 dd/mkfile 造假 swapfile，内核不会用；不要删正在用的 swapfile；
 # 也不要为了「验证」去故意吃满内存逼 swap（会卡死/杀应用）。
-# 用法：swap.sh [status|enable|disable]，默认 status。
+# 用法：swap.sh [status|enable|disable|desktop]，默认 status。
+# desktop=桌面小部件/胶囊用的机器可读一行状态（开关+用量+诊断码）。
 # 安全：只动 macOS 自己的 Data/VM 卷，绝不碰安卓 userdata 分区；
 # 磁盘剩余不足 64GiB 时拒绝启用（32GiB 上限 + 32GiB 保留，防爆盘）；
 # 上限只是记录的建议值，真正大小由内核按压力动态增减，典型用量 0-2GiB。
@@ -280,9 +281,24 @@ disable() {
   status
 }
 
+# 桌面可见一行：SWAP_DESKTOP state=off|idle|active|heavy used_mb=N total_mb=N cap_gib=32 pager=running|not-running pref=1|0|unknown
+# 状态小助手桌面小部件与胶囊状态条都按这一行显示，口径一致不打架。
+desktop() {
+  _t=$(num_or_0 "$(swap_total_mb)")
+  _u=$(swap_usage | sed -n 's/.*used = \([0-9.]*\)M.*/\1/p' | cut -d. -f1)
+  _u=$(num_or_0 "$_u")
+  if pager_running && [ "$_t" -gt 0 ] && [ "$_u" -ge 2048 ]; then _s=heavy
+  elif pager_running && [ "$_t" -gt 0 ]; then _s=active
+  elif pager_running; then _s=idle
+  else _s=off; fi
+  echo "SWAP_DESKTOP state=$_s used_mb=$_u total_mb=$_t cap_gib=$CAP_GIB pager=$(pager_running && echo running || echo not-running) pref=$(pref_enabled)"
+  diagnose status | grep -E '^(结论：|SWAP_DIAG_CODE=)' || true
+}
+
 case "$CMD" in
   status) status ;;
   enable) enable ;;
   disable) disable ;;
-  *) echo "用法：swap.sh [status|enable|disable]" >&2; exit 2 ;;
+  desktop) desktop ;;
+  *) echo "用法：swap.sh [status|enable|disable|desktop]" >&2; exit 2 ;;
 esac
