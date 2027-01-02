@@ -1,14 +1,31 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// 平板助手 — 借鉴 OPPO Pad Mini (GuangYiDing/OPPO-Pad-Mini-macOS-Release,
-// BSD-2-Clause-Patent) 的 OPDTouchControl/OPDUnlock 等功能思路，为小米平板
-// 6S Pro (SM8550, 3048x2032, 逻辑 1524x1016pt) 重新实现，未复制其代码。
-// 尺寸按物理等比例 0.855 (294/344ppi) 缩小：面板 769pt 宽，按钮高 62pt(>=44)。
+// 平板助手 — 小米平板 6S Pro (sheng, SM8550) 专用，全部参数按本机规格：
+//   面板 NT36532E LCD 12.4" 3048x2032 物理像素 / 1524x1016pt 逻辑 (2x)
+//   刷新率上限 120Hz（60/90/120 三档），294ppi，P3 广色域
+//   6 扬声器，电源键侧边指纹 FPC1020
+// 界面形态借鉴开源同类平板工具的设计思路（BSD-2-Clause-Patent 署名），
+// 未复制其代码；尺寸按本机 1524pt 逻辑宽定：面板 769pt（约半屏宽，
+// 手指好点），按钮高 62pt(>=44)，选区条高 60pt。
 import AppKit
 import Foundation
 import LocalAuthentication
 
 let kBundleID = "local.sheng.tablet-helper"
-let scale: CGFloat = 0.855 // OPPO 344ppi -> 小米 294ppi
+
+/// 小米平板 6S Pro 本机规格（唯一出处，改参数只改这里）
+enum ShengSpec {
+    static let pixelWidth = 3048          // 物理像素宽
+    static let pixelHeight = 2032         // 物理像素高
+    static let logicalWidth = 1524        // 2x 逻辑点宽
+    static let logicalHeight = 1016       // 2x 逻辑点高
+    static let maxRefreshHz = 120         // NT36532E 面板上限，绝不超
+    static let refreshSteps = [120, 90, 60]
+    static let panelName = "NT36532E LCD"
+    static let speakerCount = 6
+    static let fingerprintName = "FPC1020 电源键侧边指纹"
+    static let summary = "小米平板 6S Pro · 3048x2032（逻辑 1524x1016）· " +
+        "\(panelName) 最高 \(maxRefreshHz)Hz · P3 广色域 · \(speakerCount) 扬声器 · \(fingerprintName)"
+}
 
 func run(_ path: String, _ args: [String], timeout: Double = 10) -> String {
     let p = Process(); p.executableURL = URL(fileURLWithPath: path)
@@ -31,10 +48,25 @@ func run(_ path: String, _ args: [String], timeout: Double = 10) -> String {
     lock.lock(); data.append(rest); let out = data; lock.unlock()
     return String(data: out, encoding: .utf8) ?? ""
 }
-func script(_ name: String, _ args: [String] = [], timeout: Double = 10) -> String {
+/// 脚本查找（路径兼容）：新装工具包把脚本放在 sheng-adapt/，
+/// 旧装的还在旧目录名下，两个都认，免得升级后助手找不到脚本；
+/// 再兜底助手自己所在文件夹旁边的同名目录（整包挪位置也能用）。
+func scriptPath(_ name: String) -> String? {
     let home = FileManager.default.homeDirectoryForCurrentUser.path
-    let p = "\(home)/sheng-tools/oppo-adapt/\(name)"
-    guard FileManager.default.fileExists(atPath: p) else { return "没找到脚本 \(name)，请重装工具包" }
+    var candidates = [
+        "\(home)/sheng-tools/sheng-adapt/\(name)",
+        "\(home)/sheng-tools/mi-adapt/\(name)",
+        "\(home)/sheng-tools/oppo-adapt/\(name)", // 旧版工具包目录名，仅兼容查找
+    ]
+    // 助手 .app 在 ~/sheng-tools/平板助手.app 时，脚本在它旁边的目录里
+    let bundleDir = Bundle.main.bundleURL.deletingLastPathComponent().path
+    candidates.append("\(bundleDir)/sheng-adapt/\(name)")
+    candidates.append("\(bundleDir)/mi-adapt/\(name)")
+    candidates.append("\(bundleDir)/oppo-adapt/\(name)")
+    return candidates.first { FileManager.default.fileExists(atPath: $0) }
+}
+func script(_ name: String, _ args: [String] = [], timeout: Double = 10) -> String {
+    guard let p = scriptPath(name) else { return "没找到脚本 \(name)，请重装工具包" }
     return run("/bin/sh", [p] + args, timeout: timeout)
 }
 func notify(_ title: String, _ body: String) {
@@ -80,6 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                          ("色彩空间检查", #selector(colorspace)),
                          ("息屏策略", #selector(sleepPolicy)),
                          ("诊断日志包", #selector(diagnostics)),
+                         ("本机规格", #selector(specInfo)),
                          ("首次引导", #selector(onboarding)),
                          ("退出", #selector(quit))] {
             let item = NSMenuItem(title: t, action: sel, keyEquivalent: "")
@@ -91,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func quit() { NSApp.terminate(nil) }
+    @objc func specInfo() { notify("本机规格", ShengSpec.summary) }
     @objc func showPanel() {
         if panel == nil {
             let w: CGFloat = 769, h: CGFloat = 610 // 20按钮7行: 84+7*(62+12)=602,留边610
@@ -126,25 +160,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         panel?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
     }
+
+    /// 是不是本机原生模式：物理像素和逻辑点数必须同时对上。
+    /// 只比逻辑点数会选到 1524x1016 点但 1x（物理也是 1524x1016）的
+    /// 模式，分辨率直接减半变糊——真机踩过这个坑，所以四项全比。
+    func isNativeMode(_ m: CGDisplayMode) -> Bool {
+        m.pixelWidth == ShengSpec.pixelWidth &&
+        m.pixelHeight == ShengSpec.pixelHeight &&
+        m.width == ShengSpec.logicalWidth &&
+        m.height == ShengSpec.logicalHeight
+    }
+    func modeDesc(_ m: CGDisplayMode) -> String {
+        let hz = m.refreshRate > 0 ? "\(Int(m.refreshRate.rounded()))Hz" : "刷新率未知"
+        return "\(m.pixelWidth)x\(m.pixelHeight) 物理 / \(m.width)x\(m.height) 逻辑 · \(hz)"
+    }
+
     @objc func cycleRefresh() {
-        // 面板上限120Hz锁定；循环120->90->60。先找同分辨率真实模式切，
-        // 驱动只报单模式时记偏好并明说仍固定120，不假装降档。144不做(烧屏风险)。
-        let cur = UserDefaults.standard.integer(forKey: "refreshRate")
-        let next = cur == 120 ? 90 : (cur == 90 ? 60 : 120)
-        UserDefaults.standard.set(next, forKey: "refreshRate")
-        _ = script("refresh.sh", ["\(next)"])
-        var switched = false
+        // 面板上限120Hz锁定；循环120->90->60。只切「原生分辨率」的真实模式：
+        // 物理 3048x2032 且逻辑 1524x1016，四项全对上才切，宁可不切
+        // 也不能把分辨率切低。没有这种模式就如实报告、偏好也不改。
         let did = CGMainDisplayID()
-        if let curMode = CGDisplayCopyDisplayMode(did),
-           let modes = CGDisplayCopyAllDisplayModes(did, nil) as? [CGDisplayMode] {
-            if let target = modes.first(where: {
-                $0.width == curMode.width && $0.height == curMode.height &&
-                abs($0.refreshRate - Double(next)) < 1.0 }) {
-                switched = CGDisplaySetDisplayMode(did, target, nil) == .success
-            }
+        guard let prevMode = CGDisplayCopyDisplayMode(did) else {
+            notify("刷新率", "读不到当前显示模式，这次没切，什么都没改。")
+            return
         }
-        notify("刷新率", switched ? "已切到 \(next)Hz。"
-               : "偏好已设 \(next)Hz。当前驱动只报一个显示模式，面板仍按内核固定120Hz跑；驱动多模式落地后自动按此档切。")
+        // 下一档以屏幕实际刷新率为准（旧偏好可能和实际对不上），
+        // 读不到实际值才退回上次保存的偏好。
+        let actual = Int(prevMode.refreshRate.rounded())
+        let stored = UserDefaults.standard.integer(forKey: "refreshRate")
+        let cur = ShengSpec.refreshSteps.contains(actual) ? actual
+            : (ShengSpec.refreshSteps.contains(stored) ? stored : ShengSpec.maxRefreshHz)
+        let idx = ShengSpec.refreshSteps.firstIndex(of: cur) ?? 0
+        let next = ShengSpec.refreshSteps[(idx + 1) % ShengSpec.refreshSteps.count]
+
+        let modes = (CGDisplayCopyAllDisplayModes(did, nil) as? [CGDisplayMode]) ?? []
+        let nativeModes = modes.filter { isNativeMode($0) }
+        guard let target = nativeModes.first(where: {
+            $0.refreshRate > 0 && abs($0.refreshRate - Double(next)) < 1.0
+        }) else {
+            // 没有原生分辨率的这一档：不切、不改偏好，如实说清现状
+            let rates = Array(Set(nativeModes.map { Int($0.refreshRate.rounded()) }
+                .filter { $0 > 0 })).sorted(by: >)
+            let ratesText = rates.isEmpty ? "驱动没报任何原生分辨率模式"
+                : "原生分辨率下驱动只报了 \(rates.map { "\($0)Hz" }.joined(separator: "/"))"
+            notify("刷新率",
+                   "没切到 \(next)Hz：\(ratesText)，没有 \(next)Hz 这一档。\n" +
+                   "当前保持 \(modeDesc(prevMode))，分辨率没动，偏好也没改。\n" +
+                   "面板上限 \(ShengSpec.maxRefreshHz)Hz（\(ShengSpec.panelName)），" +
+                   "等驱动报出多档原生模式后再切，不拿降分辨率换刷新率。")
+            return
+        }
+        guard CGDisplaySetDisplayMode(did, target, nil) == .success else {
+            notify("刷新率", "系统拒绝切换到 \(next)Hz，这次没切成，当前仍是 \(modeDesc(prevMode))。")
+            return
+        }
+        // 切后读回校验：分辨率必须还是原生、刷新率必须是目标档；
+        // 对不上立刻切回原模式（回滚），并如实报告。
+        let after = CGDisplayCopyDisplayMode(did)
+        let ok = after.map {
+            isNativeMode($0) && $0.refreshRate > 0 &&
+            abs($0.refreshRate - Double(next)) < 1.0
+        } ?? false
+        if !ok {
+            let rolledBack = CGDisplaySetDisplayMode(did, prevMode, nil) == .success
+            let now = CGDisplayCopyDisplayMode(did)
+            notify("刷新率",
+                   "切到 \(next)Hz 后读回不对（\(after.map(modeDesc) ?? "读不到")），" +
+                   (rolledBack ? "已切回原来的 \(modeDesc(prevMode))。"
+                               : "切回原模式也失败了，当前是 \(now.map(modeDesc) ?? "读不到")，" +
+                                 "请到系统设置→显示器里选回 \(ShengSpec.logicalWidth)x\(ShengSpec.logicalHeight)。") +
+                   "\n偏好没改，不假装成功。")
+            return
+        }
+        // 校验通过才存偏好、同步脚本侧记录
+        UserDefaults.standard.set(next, forKey: "refreshRate")
+        let sync = script("refresh.sh", ["\(next)"])
+        notify("刷新率",
+               "已切到 \(next)Hz，分辨率保持 \(ShengSpec.pixelWidth)x\(ShengSpec.pixelHeight)" +
+               "（逻辑 \(ShengSpec.logicalWidth)x\(ShengSpec.logicalHeight)），读回校验通过。" +
+               (sync.contains("没找到脚本") ? "\n（\(sync)，不影响这次切换。）" : ""))
     }
     @objc func cycleAudio() {
         let presets = ["movie", "music", "voice", "night", "flat"]
@@ -153,7 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let next = presets[((presets.firstIndex(of: cur) ?? 0) + 1) % presets.count]
         shared?.set(next, forKey: "preset")
         UserDefaults.standard.set(next, forKey: "audioPreset")
-        notify("音效预设", script("audio.sh", [next]))
+        notify("音效预设（\(ShengSpec.speakerCount) 扬声器）", script("audio.sh", [next]))
     }
     @objc func toggleAudioEngine() {
         let shared = UserDefaults(suiteName: "org.unixnu.sheng.audio")
@@ -193,7 +287,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func displayScale() { notify("显示缩放", script("display-scale.sh")) }
     @objc func toggleChime() { notify("充电提示音", script("chime.sh", ["toggle"])) }
     @objc func hotspot() { notify("个人热点", script("hotspot.sh")) }
-    @objc func colorspace() { notify("色彩空间", script("colorspace-check.sh")) }
+    @objc func colorspace() {
+        // 色彩以系统实际挂载的色彩空间为准（NSScreen.colorSpace），
+        // 不靠 system_profiler 文本猜（真机上那条路读不到）。
+        var lines: [String] = []
+        if let screen = NSScreen.main {
+            let scaleText = String(format: "%.0fx", screen.backingScaleFactor)
+            lines.append("屏幕：\(Int(screen.frame.width))x\(Int(screen.frame.height))pt 逻辑" +
+                         "（\(scaleText)，物理约 \(ShengSpec.pixelWidth)x\(ShengSpec.pixelHeight)）")
+            if let cs = screen.colorSpace {
+                let name = cs.localizedName ?? (cs.cgColorSpace?.name as String?) ?? "未命名"
+                lines.append("当前色彩空间：\(name)")
+                if name.localizedCaseInsensitiveContains("P3") {
+                    lines.append("已按 P3 广色域显示，和本机面板规格对得上。")
+                } else if name.localizedCaseInsensitiveContains("sRGB") {
+                    lines.append("当前按 sRGB 显示，颜色会比面板能显示的范围收一点，不偏色。" +
+                                 "想用满广色域，到系统设置→显示器→颜色描述文件里选 Display P3。")
+                }
+            } else {
+                lines.append("系统没报当前色彩空间（驱动还没挂载颜色描述文件）。")
+                lines.append("本机面板（\(ShengSpec.panelName)）是小米 P3 广色域屏：" +
+                             "等驱动挂上描述文件后这里会显示 Display P3；" +
+                             "现在先按 sRGB 看也不会偏色，只是颜色范围小一点。" +
+                             "不要硬套别家平板的色彩数据，会偏色。")
+            }
+        } else {
+            lines.append("读不到主屏幕信息。")
+            lines.append("本机面板（\(ShengSpec.panelName)）是小米 P3 广色域屏，" +
+                         "驱动挂上颜色描述文件后应显示 Display P3。")
+        }
+        // 脚本侧信息只作补充：有实质内容才附上，「读不到」不往上堆
+        let extra = script("colorspace-check.sh")
+        if !extra.contains("没找到脚本") && !extra.contains("读不到") &&
+           !extra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("\n系统报告补充：\n\(extra)")
+        }
+        notify("色彩空间", lines.joined(separator: "\n"))
+    }
     @objc func sleepPolicy() { notify("息屏策略", script("sleep-policy.sh")) }
     @objc func diagnostics() { notify("诊断日志包", script("diagnostics.sh")) }
     @objc func penStatus() {
@@ -249,7 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         focusTimer?.tolerance = 1.0 // 降待机唤醒；osascript 起进程贵，3秒一轮足够
     }
     @objc func selectionBar() {
-        // 选区工具条：复制/粘贴/全选三键，尺寸 0.855
+        // 选区工具条：复制/粘贴/全选三键，按本机逻辑宽定尺寸、手指好点
         let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 342, height: 60),
                         styleMask: [.utilityWindow], backing: .buffered, defer: false)
         p.level = .floating; p.center()
@@ -278,21 +408,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var err: NSError?
         let can = ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err)
         if !can {
-            notify("指纹", st + "\n系统生物识别暂不可用（多半还没录指纹）。点确定后打开录入页，轻触电源键录入。")
+            notify("指纹（\(ShengSpec.fingerprintName)）",
+                   st + "\n系统生物识别暂不可用（多半还没录指纹）。点确定后打开录入页，轻触电源键录入。")
             _ = script("fingerprint.sh", ["enroll"])
             return
         }
         ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
                            localizedReason: "测试指纹授权（轻触电源键）") { ok, e in
             DispatchQueue.main.async {
-                notify("指纹", st + (ok ? "\n✅ 指纹授权测试通过。" : "\n指纹测试没通过：\(e?.localizedDescription ?? "已取消")"))
+                notify("指纹（\(ShengSpec.fingerprintName)）",
+                       st + (ok ? "\n✅ 指纹授权测试通过。" : "\n指纹测试没通过：\(e?.localizedDescription ?? "已取消")"))
             }
         }
     }
     @objc func onboarding() {
         UserDefaults.standard.set(true, forKey: "onboarded")
         notify("欢迎使用平板助手",
-               "菜单栏「平板」里有：旋转、显示缩放、刷新率120/90/60、音效预设、Dock优化、无障碍大字、一键远程SSH、USB串口状态、Tailscale状态、幕布、充电提示音、热点、自动弹键盘、选区工具条、笔状态、指纹、色彩检查、息屏策略、诊断日志包。\n键盘和胶囊在桌面上；切系统用控制胶囊。")
+               ShengSpec.summary + "\n\n" +
+               "菜单栏「平板」里有：旋转、显示缩放、刷新率120/90/60、音效预设、Dock优化、无障碍大字、一键远程SSH、USB串口状态、Tailscale状态、幕布、充电提示音、热点、自动弹键盘、选区工具条、笔状态、指纹、色彩检查、息屏策略、诊断日志包、本机规格。\n键盘和胶囊在桌面上；切系统用控制胶囊。")
     }
 }
 
