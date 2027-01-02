@@ -317,7 +317,7 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ inputs.page_size }}-multiboot-${{ inputs.data_size_gib }}g-tools${{ inputs.include_tools }}-fp1-core${{ inputs.unixnu_ref }}-epoch${{ inputs.seed_epoch }}-${{ hashFiles('device/scripts/patch-core-seed.py', 'device/scripts/prepare-macos-install.py', 'device/scripts/sheng-first-boot.sh', 'device/scripts/macos-first-setup.sh', 'device/scripts/org.unixnu.sheng.firstboot.plist', 'device/scripts/build-sheng-tools.sh', 'device/scripts/sheng-doctor.sh', 'device/scripts/oppo-adapt/**', 'device/board.toml', 'device/scripts/esp-ota/**', 'device/assets/wallpaper.jpg', 'device/tools/**') }}
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ inputs.page_size }}-multiboot-${{ inputs.data_size_gib }}g-tools${{ inputs.include_tools }}-fp1-core${{ inputs.unixnu_ref }}-epoch${{ inputs.seed_epoch }}-${{ hashFiles('device/scripts/patch-core-seed.py', 'device/scripts/prepare-macos-install.py', 'device/scripts/sheng-first-boot.sh', 'device/scripts/macos-first-setup.sh', 'device/scripts/org.unixnu.sheng.firstboot.plist', 'device/scripts/swap-builtin.sh', 'device/scripts/org.unixnu.sheng.swap.plist', 'device/scripts/build-sheng-tools.sh', 'device/scripts/sheng-doctor.sh', 'device/scripts/oppo-adapt/**', 'device/board.toml', 'device/scripts/esp-ota/**', 'device/assets/wallpaper.jpg', 'device/tools/**') }}
 
       # Fingerprint TA order fix (UniXNU/UniXNU-sheng#387): inside
       # package.sh, build-boot-runtime.py runs
@@ -575,6 +575,8 @@ jobs:
           cp device/scripts/macos-first-setup.sh esp-bundle/sheng-tools/
           cp device/scripts/sheng-first-boot.sh esp-bundle/sheng-tools/
           cp device/scripts/org.unixnu.sheng.firstboot.plist esp-bundle/sheng-tools/
+          cp device/scripts/swap-builtin.sh esp-bundle/sheng-tools/
+          cp device/scripts/org.unixnu.sheng.swap.plist esp-bundle/sheng-tools/
           test -f esp-bundle/sheng-tools/sheng-tools.zip
           du -sh esp-bundle esp-bundle/sheng-tools
 
@@ -593,6 +595,8 @@ jobs:
             test -s esp-bundle/sheng-tools/sheng-tools.zip || { echo "ESP bundle missing sheng-tools.zip" >&2; exit 1; }
             test -s esp-bundle/sheng-tools/sheng-tools.zip.sha256 || { echo "ESP bundle missing sheng-tools.zip.sha256" >&2; exit 1; }
             test -s esp-bundle/sheng-tools/macos-first-setup.sh || { echo "ESP bundle missing macos-first-setup.sh" >&2; exit 1; }
+            test -s esp-bundle/sheng-tools/swap-builtin.sh || { echo "ESP bundle missing builtin swap (swap-builtin.sh)" >&2; exit 1; }
+            grep -q SWAP_BUILTIN=enabled esp-bundle/sheng-tools/swap-builtin.sh || { echo "builtin swap marker missing" >&2; exit 1; }
           fi
           test ! -d esp-bundle/EFI/EFI || { echo "ESP bundle has nested EFI/EFI" >&2; exit 1; }
           find esp-bundle -type f | sort
@@ -652,7 +656,7 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ inputs.page_size }}-multiboot-${{ inputs.data_size_gib }}g-tools${{ inputs.include_tools }}-fp1-core${{ inputs.unixnu_ref }}-epoch${{ inputs.seed_epoch }}-${{ hashFiles('device/scripts/patch-core-seed.py', 'device/scripts/prepare-macos-install.py', 'device/scripts/sheng-first-boot.sh', 'device/scripts/macos-first-setup.sh', 'device/scripts/org.unixnu.sheng.firstboot.plist', 'device/scripts/build-sheng-tools.sh', 'device/scripts/sheng-doctor.sh', 'device/scripts/oppo-adapt/**', 'device/board.toml', 'device/scripts/esp-ota/**', 'device/assets/wallpaper.jpg', 'device/tools/**') }}
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ inputs.page_size }}-multiboot-${{ inputs.data_size_gib }}g-tools${{ inputs.include_tools }}-fp1-core${{ inputs.unixnu_ref }}-epoch${{ inputs.seed_epoch }}-${{ hashFiles('device/scripts/patch-core-seed.py', 'device/scripts/prepare-macos-install.py', 'device/scripts/sheng-first-boot.sh', 'device/scripts/macos-first-setup.sh', 'device/scripts/org.unixnu.sheng.firstboot.plist', 'device/scripts/swap-builtin.sh', 'device/scripts/org.unixnu.sheng.swap.plist', 'device/scripts/build-sheng-tools.sh', 'device/scripts/sheng-doctor.sh', 'device/scripts/oppo-adapt/**', 'device/board.toml', 'device/scripts/esp-ota/**', 'device/assets/wallpaper.jpg', 'device/tools/**') }}
 
       - name: root storage
         if: inputs.build_root_storage && inputs.os == 'macos'
