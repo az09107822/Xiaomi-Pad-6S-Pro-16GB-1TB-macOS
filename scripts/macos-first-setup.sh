@@ -270,6 +270,10 @@ if [ "$ENABLE_SWAP" = "1" ]; then
   defaults write org.unixnu.sheng.swap cap_gib -int 32 2>/dev/null || true
   check_default org.unixnu.sheng.swap enabled "1" "swap默认开"
   check_default org.unixnu.sheng.swap cap_gib "32" "swap动态上限32GiB"
+  # swap 桌面可见默认：状态小助手桌面小部件默认显示（只在没设过时写，
+  # 重跑不覆盖用户隐藏的选择；胶囊 swap 状态条常显不受此偏好影响）
+  defaults read local.sheng.status-monitor swapWidgetVisible >/dev/null 2>&1 || defaults write local.sheng.status-monitor swapWidgetVisible -bool true 2>/dev/null || true
+  echo "swap 桌面小部件：默认桌面可见（状态小助手菜单可隐藏/找回，胶囊也有 swap 状态条）"
   if [ -f "$HOME/sheng-tools/oppo-adapt/swap.sh" ]; then
     sh "$HOME/sheng-tools/oppo-adapt/swap.sh" enable || { echo "⚠️ swap 这次没开起来（见上），不影响进桌面，稍后跑 swap.sh enable 重试。" >&2; SETUP_FAILED=1; }
   elif [ -f "$(dirname "$0")/oppo-adapt/swap.sh" ]; then
