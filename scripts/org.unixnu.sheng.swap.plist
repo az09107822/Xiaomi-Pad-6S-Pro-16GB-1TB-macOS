@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- swap 内置守护模板：种子 patch-core-seed.py 按此生成并写入
+     /Library/LaunchDaemons/，SHENG_SWAP_USER 换成主人账号（miejianguo）。
+     每次开机 root 自动 enable dynamic_pager，不依赖下载工具包/登录。 -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.unixnu.sheng.swap</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>/Library/Application Support/ShengSwap/swap-builtin.sh</string>
+		<string>enable</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>SHENG_SWAP_USER</key>
+		<string>miejianguo</string>
+		<key>SHENG_SWAP_CAP_GIB</key>
+		<string>32</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/var/log/sheng-swap.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/sheng-swap.log</string>
+</dict>
+</plist>

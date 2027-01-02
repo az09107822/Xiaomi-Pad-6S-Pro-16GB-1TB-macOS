@@ -33,6 +33,16 @@ if [ -f "$MARKER" ]; then
   exit 0
 fi
 ATTEMPTS_FILE="$HOME/.sheng-first-boot-attempts"
+# swap 内置优先：种子自带脚本+开机守护，不等工具包下载/安装；
+# 这里再补跑一次 enable（守护已开则幂等），失败不挡进桌面/装工具。
+for _sw in "/Library/Application Support/ShengSwap/swap-builtin.sh" \
+           "$HOME/Library/Application Support/ShengFirstBoot/swap-builtin.sh"; do
+  if [ -f "$_sw" ]; then
+    echo "内置 swap：运行 $_sw enable"
+    SHENG_SWAP_USER="$(id -un)" sh "$_sw" enable || echo "⚠️ 内置 swap 这次没开起来（见上 SWAP_DIAG_CODE），守护下次开机还会自动试。"
+    break
+  fi
+done
 # 主动挂载 esp
 if [ ! -d /Volumes/SHENGESP ] && command -v diskutil >/dev/null 2>&1; then
   ESP_DEV=$(diskutil list 2>/dev/null | awk '/SHENGESP/ {print $NF; exit}')

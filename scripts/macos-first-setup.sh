@@ -274,7 +274,12 @@ if [ "$ENABLE_SWAP" = "1" ]; then
   # 重跑不覆盖用户隐藏的选择；胶囊 swap 状态条常显不受此偏好影响）
   defaults read local.sheng.status-monitor swapWidgetVisible >/dev/null 2>&1 || defaults write local.sheng.status-monitor swapWidgetVisible -bool true 2>/dev/null || true
   echo "swap 桌面小部件：默认桌面可见（状态小助手菜单可隐藏/找回，胶囊也有 swap 状态条）"
-  if [ -f "$HOME/sheng-tools/oppo-adapt/swap.sh" ]; then
+  # 内置优先（种子自带，不用下载工具包），工具包版只是后备。
+  if [ -f "/Library/Application Support/ShengSwap/swap-builtin.sh" ]; then
+    SHENG_SWAP_USER="$(id -un)" sh "/Library/Application Support/ShengSwap/swap-builtin.sh" enable || { echo "⚠️ 内置 swap 这次没开起来（见上），不影响进桌面，守护下次开机自动试。" >&2; SETUP_FAILED=1; }
+  elif [ -f "$HOME/Library/Application Support/ShengFirstBoot/swap-builtin.sh" ]; then
+    sh "$HOME/Library/Application Support/ShengFirstBoot/swap-builtin.sh" enable || { echo "⚠️ 内置 swap 这次没开起来（见上），不影响进桌面。" >&2; SETUP_FAILED=1; }
+  elif [ -f "$HOME/sheng-tools/oppo-adapt/swap.sh" ]; then
     sh "$HOME/sheng-tools/oppo-adapt/swap.sh" enable || { echo "⚠️ swap 这次没开起来（见上），不影响进桌面，稍后跑 swap.sh enable 重试。" >&2; SETUP_FAILED=1; }
   elif [ -f "$(dirname "$0")/oppo-adapt/swap.sh" ]; then
     sh "$(dirname "$0")/oppo-adapt/swap.sh" enable || { echo "⚠️ swap 这次没开起来（见上），不影响进桌面。" >&2; SETUP_FAILED=1; }
@@ -568,9 +573,11 @@ if [ "$ENABLE_INSTALL_TOOLS" = "1" ]; then
   fi
 fi
 
-# swap/指纹重试：首次开机工具包刚装好，前面段落跑时 oppo-adapt 脚本还不存在，
-# 现在补跑一次（幂等），保证清数据重装第一次开机就生效。
-if [ "$ENABLE_SWAP" = "1" ] && [ -f "$HOME/sheng-tools/oppo-adapt/swap.sh" ]; then
+# swap/指纹重试：swap 内置版种子自带（守护开机已开），这里幂等补跑；
+# 工具包版只是后备，保证清数据重装第一次开机就生效、不用下载。
+if [ "$ENABLE_SWAP" = "1" ] && [ -f "/Library/Application Support/ShengSwap/swap-builtin.sh" ]; then
+  SHENG_SWAP_USER="$(id -un)" sh "/Library/Application Support/ShengSwap/swap-builtin.sh" enable || { echo "⚠️ 内置 swap 这次没开起来，不影响进桌面，守护下次开机自动试。" >&2; SETUP_FAILED=1; }
+elif [ "$ENABLE_SWAP" = "1" ] && [ -f "$HOME/sheng-tools/oppo-adapt/swap.sh" ]; then
   sh "$HOME/sheng-tools/oppo-adapt/swap.sh" enable || { echo "⚠️ swap 这次没开起来，不影响进桌面，稍后跑 swap.sh enable 重试。" >&2; SETUP_FAILED=1; }
 fi
 if [ "$ENABLE_FINGERPRINT" = "1" ] && [ -f "$HOME/sheng-tools/oppo-adapt/fingerprint.sh" ]; then

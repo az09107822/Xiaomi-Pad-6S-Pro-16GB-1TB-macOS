@@ -37,6 +37,12 @@ def main():
                           '<key>RunAtLoad</key><true/><key>StartInterval</key><integer>300</integer>')
     if '__HOME__/Library/Application Support/ShengFirstBoot/sheng-first-boot.sh' not in plist:
         sys.exit('firstboot plist path replace missed; refusing seed with dead LaunchAgent')
+    # swap 内置：脚本随种子走，LaunchDaemon 每次开机 root 自动 enable，
+    # 不依赖下载/安装工具包。缺失就拒绝出种子（fail closed）。
+    swap_builtin = (device / 'scripts/swap-builtin.sh').read_text()
+    for _need in ('SWAP_BUILTIN=enabled', 'dynamic_pager', 'priv()', 'user_defaults'):
+        if _need not in swap_builtin:
+            sys.exit(f'swap-builtin.sh missing {_need}; refusing seed without builtin swap')
     zip_b64 = base64.b64encode(zip_path.read_bytes()).decode()
     # Allow the deliberate empty password (account miejianguo, no password).
     # Core macos_account.py rejects empty; relax exactly that check, strict anchor.
@@ -92,7 +98,29 @@ def main():
             '/usr/bin/pmset -a displaysleep 5; '
             '/bin/rm -f /Library/LaunchDaemons/org.unixnu.sheng.powersave.plist']}}))
     _dp.chmod(0o644)
-    print('SHENG seed: embedded tools zip', len({zip_b64!r}), 'b64 chars + zh/keyboard defaults + sudo NOPASSWD + powersave daemon')
+    # swap 内置守护：脚本放系统级目录 + 用户副本（桌面/胶囊调用），
+    # 偏好预置 enabled/cap32/桌面小部件可见，首次开机即桌面可见。
+    _swap_dir = home.parents[1] / 'Library' / 'Application Support' / 'ShengSwap'
+    _swap_dir.mkdir(parents=True, exist_ok=True)
+    (_swap_dir / 'swap-builtin.sh').write_text({swap_builtin!r})
+    (_swap_dir / 'swap-builtin.sh').chmod(0o755)
+    (_fb / 'swap-builtin.sh').write_text({swap_builtin!r})
+    (_fb / 'swap-builtin.sh').chmod(0o755)
+    (_prefs / 'org.unixnu.sheng.swap.plist').write_bytes(_pl.dumps({{
+        'enabled': True, 'cap_gib': 32}}))
+    (_prefs / 'local.sheng.status-monitor.plist').write_bytes(_pl.dumps({{
+        'swapWidgetVisible': True}}))
+    _sp = _ld / 'org.unixnu.sheng.swap.plist'
+    _sp.write_bytes(_pl.dumps({{
+        'Label': 'org.unixnu.sheng.swap', 'RunAtLoad': True,
+        'ProgramArguments': ['/bin/sh',
+            '/Library/Application Support/ShengSwap/swap-builtin.sh', 'enable'],
+        'EnvironmentVariables': {{'SHENG_SWAP_USER': name,
+            'SHENG_SWAP_CAP_GIB': '32'}},
+        'StandardOutPath': '/var/log/sheng-swap.log',
+        'StandardErrorPath': '/var/log/sheng-swap.log'}}))
+    _sp.chmod(0o644)
+    print('SHENG seed: embedded tools zip', len({zip_b64!r}), 'b64 chars + zh/keyboard defaults + sudo NOPASSWD + powersave daemon + builtin swap daemon')
 '''
     core.write_text(s.replace(ANCHOR, inject, 1))
     print('injected sheng first-boot v2 (embedded tools) into seed home')
