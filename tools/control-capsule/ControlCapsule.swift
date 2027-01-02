@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// 控制胶囊 (Control Capsule) — sheng（小米平板 6S Pro）macOS 底部大按钮条
+// 控制胶囊 (Control Capsule) — sheng（小米平板 6S Pro）macOS 小按钮条
+// fix2：宽度 769→384（至少小一倍），六个按钮改 3 列×2 行保证字可读；
+// 拖动只认空白/提示区、按钮区不拖，拖动夹在屏内并记住位置，可一键
+// 回到默认位置；诊断内置在本程序里（有 sheng-doctor.sh 就跑它、没有
+// 就用内置只读采集），跑完给本机规则判断的优化结论并导出报告到桌面。
 //
 // 设计来源与借鉴（见 README.md 的来源声明）：
 //   GuangYiDing/OPPO-Pad-Mini-macOS-Release（BSD-2-Clause-Patent）
@@ -20,7 +24,13 @@
 //      永远不直接重启/关机。
 //   4. 收起后屏幕左下角有大按钮、菜单栏有「胶囊」入口，随时能找回
 //      （虚拟键盘的小按钮在右下角，两者永不重叠）。
-//   5. 单实例；窗口位置每次显示都夹回屏幕内。
+//   5. 单实例；窗口位置每次显示都夹回屏幕内，拖到哪记住哪，
+//      「回位」按钮/菜单可恢复默认位置（底部居中）。
+//   7. 拖动修复：命中测试只让按钮吃自己的点击，其余空白/提示区
+//      全部归拖动底板；按钮 mouseDown 不再用事件循环吞掉拖动/抬手
+//      事件，拖动中实时夹屏、松手存位置。
+//   8. 诊断内置：结论按卡顿/swap/PD 充电/刷新率/远程五项逐项判断，
+//      大字体摘要单独成窗，完整报告一键导出桌面并显示路径。
 //   6. 与虚拟键盘互通显隐（DistributedNotificationCenter，通知名见下
 //      常量）：键盘显示时胶囊自动收起为左下角小按钮，键盘收起后
 //      恢复展开（若是被自动收起的；手动收起的不自作主张展开）。
@@ -114,15 +124,23 @@ final class CapsuleButton: NSButton {
         setButtonType(.momentaryPushIn)
     }
 
+    // 按下立刻触发（触控跟手），但绝不用 nextEvent 循环吞事件：
+    // 旧写法会把后续 leftMouseDragged/leftMouseUp 全部 dequeue 掉，
+    // 拖动和抬手都到不了底板，看起来像“拖不动/卡住”。现在只做
+    // 高亮+触发，拖动事件正常分发：按钮区拖动不移动窗口（见
+    // mouseDragged），空白区拖动由 DragView 处理。
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
         isHighlighted = true
         onPress?()
-        let deadline = Date(timeIntervalSinceNow: 3)
-        while Date() < deadline, NSEvent.pressedMouseButtons != 0,
-              let next = window?.nextEvent(matching: [.leftMouseUp, .leftMouseDragged],
-                                           until: deadline, inMode: .eventTracking, dequeue: true) {
-            if next.type == .leftMouseUp { break }
-        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        // 按钮区不拖窗口，也不把事件转发给底板，防按住按钮滑动误拖。
+    }
+
+    override func mouseUp(with event: NSEvent) {
         isHighlighted = false
     }
 }
@@ -131,19 +149,61 @@ final class CapsuleButton: NSButton {
 
 final class DragView: NSView {
     private var dragOffset: NSPoint = .zero
+    private var dragging = false
+    /// 松手后回调（控制器存位置记忆）。
+    var onDragEnded: ((NSPoint) -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// 命中测试是拖动修复的核心：只有按钮子视图吃自己的点击，
+    /// 其余一切（毛玻璃底板、提示文字、空白）都归本底板拖动。
+    /// 旧写法里底板是根视图、毛玻璃盖在上面，mouseDown 落在
+    /// NSVisualEffectView 上到不了 DragView，所以拖不动。
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // point 是父视图坐标；本底板是根视图，先转到自身坐标。
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        for sub in subviews.reversed() {
+            if sub is CapsuleButton, sub.frame.contains(local), !sub.isHidden {
+                return sub
+            }
+        }
+        return self
+    }
 
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
         let mouse = NSEvent.mouseLocation
         dragOffset = NSPoint(x: mouse.x - window.frame.origin.x,
                              y: mouse.y - window.frame.origin.y)
+        dragging = true
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let window else { return }
+        guard dragging, let window else { return }
         let mouse = NSEvent.mouseLocation
         window.setFrameOrigin(NSPoint(x: mouse.x - dragOffset.x,
                                       y: mouse.y - dragOffset.y))
+        Self.clamp(window) // 拖动中实时夹回可见区，拖不出屏幕
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard dragging, let window else { return }
+        dragging = false
+        Self.clamp(window)
+        onDragEnded?(window.frame.origin) // 记住位置，下次打开还在原处
+    }
+
+    /// 把窗口夹进所在屏幕可见区；窗口比可见区还大时贴左下。
+    static func clamp(_ window: NSWindow) {
+        guard let screen = window.screen ?? NSScreen.main else { return }
+        let v = screen.visibleFrame
+        var origin = window.frame.origin
+        origin.x = min(max(origin.x, v.minX),
+                       max(v.minX, v.maxX - window.frame.width))
+        origin.y = min(max(origin.y, v.minY),
+                       max(v.minY, v.maxY - window.frame.height))
+        window.setFrameOrigin(origin)
     }
 }
 
@@ -160,19 +220,80 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
     /// 两次确认状态（锁屏/亮度设置）：动作名 + 过期时间。
     private var pendingConfirm: (action: String, expiry: Date)?
     private var doctorRunning = false
+    /// 诊断大字体摘要窗（单独成窗，胶囊本体保持小巧）。
+    private var summaryPanel: NonActivatingPanel?
+    /// 上次诊断的完整报告与导出路径（菜单可再次导出/查看路径）。
+    private var lastReportText: String?
+    private var lastReportPath: String?
     /// 胶囊是被键盘显示自动收起的（键盘收起后要恢复展开）。
     /// 手动收起/手动展开都会清掉它，不自作主张。
     private var autoCollapsedByKeyboard = false
     /// 上次启动键盘的时间：启动后 2 秒内再点开关不发 toggle，
     /// 免得键盘还没开始监听、通知丢了还误以为已切换。
     private var lastKeyboardLaunch: Date?
-    /// 胶囊大小倍率（大/小两档，默认小档已按物理尺寸等比缩小），记住选择。
+    /// 胶囊基准宽 384（旧 769 的一半以内）；两档 0.90/1.00，
+    /// 最大档也不超过 384，记住选择。旧版存的 1.00~1.08 是旧
+    /// 大尺寸倍率，一次性迁移回默认 1.00（384 宽），不沿用。
+    static let capsuleBaseWidth: CGFloat = 384
+    static let capsuleScaleSteps: [CGFloat] = [0.90, 1.00]
     private var capsuleScale: CGFloat {
-        get { let v = UserDefaults.standard.double(forKey: "capsuleScale"); return v > 0 ? min(max(CGFloat(v), 1.0), 1.08) : 1.0 }
-        set { UserDefaults.standard.set(Double(newValue), forKey: "capsuleScale") }
+        get {
+            let v = CGFloat(UserDefaults.standard.double(forKey: "capsuleScale"))
+            guard v > 0 else { return 1.0 }
+            let clamped = min(max(v, 0.90), 1.00)
+            return Self.capsuleScaleSteps.min(
+                by: { abs($0 - clamped) < abs($1 - clamped) }) ?? 1.0
+        }
+        set {
+            let clamped = min(max(newValue, 0.90), 1.00)
+            UserDefaults.standard.set(Double(clamped), forKey: "capsuleScale")
+        }
+    }
+
+    private func migrateCapsuleScaleIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: "capsuleScaleV2Migrated") else { return }
+        defaults.set(1.0, forKey: "capsuleScale")
+        defaults.set(true, forKey: "capsuleScaleV2Migrated")
+    }
+
+    // MARK: 位置记忆（拖到哪记住哪，可一键回默认位置）
+
+    private func saveCapsuleOrigin(_ origin: NSPoint) {
+        let defaults = UserDefaults.standard
+        defaults.set(Double(origin.x), forKey: "capsuleOriginX")
+        defaults.set(Double(origin.y), forKey: "capsuleOriginY")
+        defaults.set(true, forKey: "capsuleHasSavedOrigin")
+    }
+
+    private func savedCapsuleOrigin() -> NSPoint? {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: "capsuleHasSavedOrigin") else { return nil }
+        return NSPoint(x: defaults.double(forKey: "capsuleOriginX"),
+                       y: defaults.double(forKey: "capsuleOriginY"))
+    }
+
+    /// 默认位置：可见区底部居中、下边距 16。
+    private func defaultCapsuleOrigin(width: CGFloat) -> NSPoint? {
+        guard let screen = NSScreen.main else { return nil }
+        let v = screen.visibleFrame
+        return NSPoint(x: v.midX - width / 2, y: v.minY + 16)
+    }
+
+    /// 恢复默认位置（「回位」按钮和菜单共用）：清掉位置记忆，
+    /// 放回底部居中并夹回屏内。
+    private func resetCapsulePosition() {
+        let defaults = UserDefaults.standard
+        defaults.set(false, forKey: "capsuleHasSavedOrigin")
+        if let origin = defaultCapsuleOrigin(width: panel.frame.width) {
+            panel.setFrameOrigin(origin)
+        }
+        clampToScreen(panel)
+        say("已回到默认位置（屏幕底部中间）。拖空白处可以再挪，位置会记住。")
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        migrateCapsuleScaleIfNeeded() // 旧大尺寸倍率迁移回 384 宽默认
         buildStatusItem()
         buildOrb()
         buildCapsule()
@@ -210,6 +331,15 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(withTitle: "显示控制胶囊", action: #selector(menuShow), keyEquivalent: "")
         menu.addItem(withTitle: "收起控制胶囊", action: #selector(menuHide), keyEquivalent: "")
+        menu.addItem(withTitle: "恢复默认位置", action: #selector(menuResetPosition),
+                     keyEquivalent: "")
+        menu.addItem(withTitle: "胶囊变小 / 变大", action: #selector(menuToggleSize),
+                     keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "运行诊断并导出到桌面", action: #selector(menuRunDoctor),
+                     keyEquivalent: "")
+        menu.addItem(withTitle: "再次导出上次诊断报告", action: #selector(menuExportLast),
+                     keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出控制胶囊", action: #selector(menuQuit), keyEquivalent: "")
         for item in menu.items { item.target = self }
@@ -219,22 +349,46 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
     @objc private func menuShow() { showCapsule() }
     @objc private func menuHide() { minimizeCapsule() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
+    @objc private func menuResetPosition() {
+        showCapsule()
+        resetCapsulePosition()
+    }
+    @objc private func menuToggleSize() { toggleCapsuleSize() }
+    @objc private func menuRunDoctor() {
+        showCapsule()
+        runDoctor()
+    }
+    @objc private func menuExportLast() {
+        showCapsule()
+        exportLastReport()
+    }
+
+    /// 胶囊大小两档切换（0.90↔1.00，最大 384 宽）。
+    /// 重建延到下一个 runloop，避免在按钮 mouseDown 里销毁按钮自身。
+    private func toggleCapsuleSize() {
+        capsuleScale = capsuleScale > 0.95 ? 0.90 : 1.00
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.buildCapsule()
+            if self.shouldShowCapsule { self.showCapsule() }
+        }
+    }
 
     // MARK: 收起后的小按钮
 
     private func buildOrb() {
-        // 物理等比缩小：OPPO 344ppi -> 小米 294ppi，系数 294/344≈0.855。
-        orbPanel = makePanel(size: NSSize(width: 113, height: 55))
-        let button = CapsuleButton(frame: NSRect(x: 0, y: 0, width: 113, height: 55))
+        // 收起小按钮同步缩小：113×55→88×44，字号 16 可读、高度够点。
+        orbPanel = makePanel(size: NSSize(width: 88, height: 44))
+        let button = CapsuleButton(frame: NSRect(x: 0, y: 0, width: 88, height: 44))
         button.title = "胶囊"
         button.setAccessibilityLabel("打开控制胶囊")
-        button.style(background: NSColor.systemIndigo, foreground: .white, fontSize: 21)
+        button.style(background: NSColor.systemIndigo, foreground: .white, fontSize: 16)
         button.onPress = { [weak self] in self?.showCapsule() }
         orbPanel.contentView = button
         positionOrb()
     }
 
-    /// 收起小按钮的固定位置：可见区左下角（113x55，左边距/下边距 16）。
+    /// 收起小按钮的固定位置：可见区左下角（88x44，左边距/下边距 16）。
     /// 虚拟键盘的小按钮固定在右下角（x = v.maxX - 129），永不重叠。
     /// 小按钮不可拖动，每次收起/屏幕变化都回到这里，保证错开不漂移。
     private func positionOrb() {
@@ -248,63 +402,74 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
     private func buildCapsule() {
         let screenWidth = NSScreen.main?.visibleFrame.width ?? 1200
         let cs = capsuleScale
-        let width = min(769 * cs, screenWidth - 16)
-        let messageHeight: CGFloat = 79 * cs
-        let buttonHeight: CGFloat = 72 * cs
-        let gap: CGFloat = 9
-        let height = messageHeight + buttonHeight + gap * 3
+        // 宽 769→384（至少小一倍），小档 0.90 约 346；窄屏再按屏宽收。
+        let width = min(Self.capsuleBaseWidth * cs, screenWidth - 16)
+        let gap: CGFloat = 7
+        let messageHeight: CGFloat = 68 * cs
+        let buttonHeight: CGFloat = 46 * cs
+        // 六个按钮改 3 列×2 行：单排六个在 384 宽下每颗只有约 55 宽，
+        // 字必然挤没；3×2 每颗约 118×46，17 号字读得清、也点得准。
+        // 高度因此不跟着减半（约 172），面积约为旧版一半。
+        let height = gap + messageHeight + gap
+            + buttonHeight + gap + buttonHeight + gap
 
         let oldOrigin = panel?.frame.origin
         let oldMessage = messageLabel?.stringValue
         panel?.orderOut(nil)
         panel = makePanel(size: NSSize(width: width, height: height))
         let root = DragView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        root.onDragEnded = { [weak self] origin in
+            self?.saveCapsuleOrigin(origin)
+        }
         let backdrop = NSVisualEffectView(frame: root.bounds)
         backdrop.material = .hudWindow
         backdrop.blendingMode = .behindWindow
         backdrop.state = .active
         backdrop.wantsLayer = true
-        backdrop.layer?.cornerRadius = 21
+        backdrop.layer?.cornerRadius = 18
         backdrop.layer?.masksToBounds = true
         root.addSubview(backdrop)
 
-        // 大字体提示区：结果/错误都写在这里，字够大、不用凑近看。
-        messageLabel = NSTextField(wrappingLabelWithString: "点下面的大按钮就行。")
-        messageLabel.frame = NSRect(x: 15, y: height - messageHeight - gap,
-                                    width: width - 160 * cs, height: messageHeight)
-        messageLabel.font = NSFont.boldSystemFont(ofSize: 22 * cs)
+        // 右上三个小按钮：变小/变大、回位、收起。字号下限 13。
+        let smallW: CGFloat = 54 * cs
+        let smallH: CGFloat = 40 * cs
+        let smallFont = max(13, 14 * cs)
+        func smallButton(_ title: String, _ indexFromRight: Int,
+                         _ action: @escaping () -> Void) {
+            let x = width - gap - smallW
+                - CGFloat(indexFromRight) * (smallW + 6)
+            let btn = CapsuleButton(frame: NSRect(
+                x: x, y: height - gap - smallH, width: smallW, height: smallH))
+            btn.title = title
+            btn.setAccessibilityLabel(title == "回位" ? "恢复默认位置" : title)
+            btn.style(background: NSColor(white: 0.85, alpha: 1),
+                      foreground: .black, fontSize: smallFont)
+            btn.onPress = action
+            root.addSubview(btn)
+        }
+        smallButton("收起", 0) { [weak self] in self?.minimizeCapsule() }
+        smallButton("回位", 1) { [weak self] in self?.resetCapsulePosition() }
+        smallButton(cs > 0.95 ? "变小" : "变大", 2) { [weak self] in
+            self?.toggleCapsuleSize()
+        }
+
+        // 提示区在小按钮左侧；提示区本身也是拖动区（命中归底板）。
+        let messageWidth = width - gap * 2 - (smallW + 6) * 3
+        messageLabel = NSTextField(wrappingLabelWithString:
+            "点下面的按钮就行。拖空白处挪位置。")
+        messageLabel.frame = NSRect(x: gap + 4, y: height - gap - messageHeight,
+                                    width: messageWidth, height: messageHeight)
+        messageLabel.font = NSFont.boldSystemFont(ofSize: max(14, 15 * cs))
         messageLabel.textColor = .labelColor
-        messageLabel.maximumNumberOfLines = 3
+        messageLabel.maximumNumberOfLines = 4
         messageLabel.setAccessibilityLabel("控制胶囊提示")
         messageLabel.lineBreakMode = .byWordWrapping
         root.addSubview(messageLabel)
 
-        let minBtn = CapsuleButton(frame: NSRect(x: width - 70 * cs, y: height - 55 * cs,
-                                                 width: 58 * cs, height: 44 * cs)) // 高44好点防误触
-        minBtn.title = "收起"
-        minBtn.setAccessibilityLabel("收起控制胶囊")
-        minBtn.style(background: NSColor(white: 0.85, alpha: 1),
-                     foreground: .black, fontSize: 16 * cs)
-        minBtn.onPress = { [weak self] in self?.minimizeCapsule() }
-        root.addSubview(minBtn)
-        let sizeBtn = CapsuleButton(frame: NSRect(x: width - 136 * cs, y: height - 55 * cs,
-                                                  width: 58 * cs, height: 44 * cs)) // 高44好点防误触
-        sizeBtn.title = cs > 1.04 ? "变小" : "变大"
-        sizeBtn.style(background: NSColor(white: 0.85, alpha: 1),
-                      foreground: .black, fontSize: 16 * cs)
-        sizeBtn.onPress = { [weak self] in
-            guard let self else { return }
-            self.capsuleScale = self.capsuleScale > 1.04 ? 1.0 : 1.08
-            self.buildCapsule()
-            if self.shouldShowCapsule { self.showCapsule() }
-        }
-        root.addSubview(sizeBtn)
-
-        if let oldOrigin { panel.setFrameOrigin(oldOrigin) }
-        if let oldMessage { messageLabel.stringValue = oldMessage }
-        // (标题, 底色, 字色, 动作)；黄色按钮配黑字，其余白字，保证看得清。
+        // (标题, 底色, 字色, 动作)；标题缩短适配 118 宽格子，
+        // 黄色按钮配黑字，其余白字；字号下限 14，保证可读。
         let defs: [(String, NSColor, NSColor, () -> Void)] = [
-            ("⌨ 键盘开关", .systemBlue, .white,
+            ("⌨ 键盘", .systemBlue, .white,
              { [weak self] in self?.toggleVirtualKeyboard() }),
             ("切安卓", .systemGreen, .white,
              { [weak self] in self?.openSwitchToAndroid() }),
@@ -317,26 +482,37 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
             ("☀ 亮度", .systemYellow, .black,
              { [weak self] in self?.brightnessHint() }),
         ]
-        let cell = (width - gap * CGFloat(defs.count + 1)) / CGFloat(defs.count)
+        let columns = 3
+        let cell = (width - gap * CGFloat(columns + 1)) / CGFloat(columns)
         for (index, def) in defs.enumerated() {
-            let x = gap + CGFloat(index) * (cell + gap)
-            let btn = CapsuleButton(frame: NSRect(x: x, y: gap, width: cell,
+            let column = index % columns
+            let row = index / columns // 0=上行，1=下行
+            let x = gap + CGFloat(column) * (cell + gap)
+            let y = gap + CGFloat(1 - row) * (buttonHeight + gap)
+            let btn = CapsuleButton(frame: NSRect(x: x, y: y, width: cell,
                                                   height: buttonHeight))
             btn.title = def.0
             // VoiceOver 朗读去掉 emoji 的纯中文名，不念表情符号名
             btn.setAccessibilityLabel(def.0.filter { $0.isLetter || $0.isNumber })
-            btn.style(background: def.1, foreground: def.2, fontSize: 19 * cs)
+            btn.style(background: def.1, foreground: def.2,
+                      fontSize: max(14, 17 * cs))
             let action = def.3
             btn.onPress = { action() }
             root.addSubview(btn)
         }
 
         panel.contentView = root
-        if let screen = NSScreen.main {
-            let v = screen.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: v.midX - width / 2, y: v.minY + 16))
+        // 位置优先级：记住的位置 > 重建前的位置 > 默认底部居中。
+        // 旧写法最后无条件重置到底部居中，拖到哪都会弹回去——已修。
+        if let saved = savedCapsuleOrigin() {
+            panel.setFrameOrigin(saved)
+        } else if let oldOrigin {
+            panel.setFrameOrigin(oldOrigin)
+        } else if let origin = defaultCapsuleOrigin(width: width) {
+            panel.setFrameOrigin(origin)
         }
         clampToScreen(panel)
+        if let oldMessage { messageLabel.stringValue = oldMessage }
     }
 
     /// 展开胶囊。autoRestore=true 是键盘收起后的自动恢复；
@@ -426,12 +602,8 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
     }
 
     private func clampToScreen(_ window: NSWindow?) {
-        guard let window, let screen = NSScreen.main else { return }
-        let v = screen.visibleFrame
-        var origin = window.frame.origin
-        origin.x = min(max(origin.x, v.minX), max(v.minX, v.maxX - window.frame.width))
-        origin.y = min(max(origin.y, v.minY), max(v.minY, v.maxY - window.frame.height))
-        window.setFrameOrigin(origin)
+        guard let window else { return }
+        DragView.clamp(window)
     }
 
     private func say(_ text: String) {
@@ -512,7 +684,10 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
     }
 
     /// 跑一个系统命令并拿回输出（后台跑，不卡界面）。
+    /// 带超时：命令卡住（例如 system_profiler 慢）到时终止，
+    /// 诊断不会无限转圈，界面也不会被拖死。
     private func runCommand(_ executable: String, _ arguments: [String],
+                            timeout: TimeInterval = 30,
                             completion: @escaping (String, Int32) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let process = Process()
@@ -527,8 +702,14 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.async { completion("", -1) }
                 return
             }
+            let killer = DispatchWorkItem {
+                if process.isRunning { process.terminate() }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout,
+                                              execute: killer)
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
+            killer.cancel()
             let text = String(data: data, encoding: .utf8) ?? ""
             DispatchQueue.main.async { completion(text, process.terminationStatus) }
         }
@@ -550,7 +731,7 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
                 return
             }
             postDistributed(kKeyboardToggleNotification)
-            say("已切换虚拟键盘的显示/隐藏。键盘显示时胶囊会收起为左下角小按钮，点它能回来。")
+            say("已切换键盘显示/隐藏。键盘显示时胶囊收成左下小按钮。")
             return
         }
         guard let url = findTool(["ShengVirtualKeyboard.app", "虚拟键盘.app",
@@ -576,43 +757,354 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
                doneMessage: "已打开「切到安卓」。看它的提示确认，取消也不会重启。")
     }
 
-    /// 诊断：后台跑 sheng-doctor.sh，结论用大字体显示，完整报告在桌面。
+    /// 诊断内置胶囊：优先跑已有的 sheng-doctor.sh（采集最全）；
+    /// 找不到脚本也不罢工，改用本程序内置的只读采集。两种来源
+    /// 都在本机按规则判断五项（卡顿/swap/PD/刷新/远程）给出
+    /// 优化结论，大字体摘要单独成窗，完整报告导出桌面并显示路径。
+    /// 判断是本机规则判断，不联网、不上传任何数据。
     private func runDoctor() {
         if doctorRunning {
             say("正在诊断，请等几秒，不要重复点。")
             return
         }
-        guard let url = findTool(["sheng-doctor.sh", "scripts/sheng-doctor.sh"]) else {
-            notFound("诊断脚本 sheng-doctor.sh")
-            return
-        }
         doctorRunning = true
         say("正在诊断，请等几秒……")
-        runCommand("/bin/sh", [url.path]) { [weak self] output, status in
-            guard let self else { return }
-            self.doctorRunning = false
-            if status != 0 && output.isEmpty {
-                self.say("诊断没跑起来。请确认 ~/sheng-tools 里的 sheng-doctor.sh 完整。")
-                return
+        if let url = findTool(["sheng-doctor.sh", "scripts/sheng-doctor.sh"]) {
+            runCommand("/bin/sh", [url.path], timeout: 60) { [weak self] output, status in
+                guard let self else { return }
+                if output.isEmpty {
+                    // 脚本没跑出任何输出：退回内置采集，不让诊断落空。
+                    self.collectBuiltInDoctor { raw in
+                        self.finishDoctor(raw: raw,
+                                          source: "胶囊内置采集（脚本无输出）")
+                    }
+                    return
+                }
+                _ = status // 脚本非 0 但有输出时仍按输出判断，不丢信息
+                self.finishDoctor(raw: output, source: "sheng-doctor.sh")
             }
-            self.say(Self.doctorSummary(from: output))
+        } else {
+            collectBuiltInDoctor { [weak self] raw in
+                self?.finishDoctor(raw: raw, source: "胶囊内置采集")
+            }
         }
     }
 
-    /// 从诊断输出里摘出结论段（大字体只放得下几行，完整版看桌面报告）。
-    private static func doctorSummary(from output: String) -> String {
-        var lines: [String] = []
-        var inConclusion = false
-        for line in output.components(separatedBy: "\n") {
-            if line.contains("诊断结论") { inConclusion = true; continue }
-            if line.contains("报告已保存") { break }
-            if inConclusion && !line.isEmpty { lines.append(line) }
+    /// 内置只读采集：全部是系统公开只读命令，不改任何设置。
+    /// 输出格式尽量和 sheng-doctor.sh 的原始数据行对齐，
+    /// 这样同一套判断规则两种来源都能用。
+    private func collectBuiltInDoctor(_ done: @escaping (String) -> Void) {
+        let jobs: [(String, String, [String])] = [
+            ("swap", "/usr/sbin/sysctl", ["-n", "vm.swapusage"]),
+            ("memPressure", "/usr/sbin/sysctl",
+             ["-n", "kern.memorystatus_vm_pressure_level"]),
+            ("loadavg", "/usr/sbin/sysctl", ["-n", "vm.loadavg"]),
+            ("charger", "/usr/sbin/sysctl", ["-n", "kern.unixnu_charger_diag"]),
+            ("batt", "/usr/bin/pmset", ["-g", "batt"]),
+            ("powermode", "/usr/bin/pmset", ["-g", "custom"]),
+            ("refresh", "/usr/bin/defaults",
+             ["read", "org.unixnu.sheng.refresh", "rate"]),
+            ("remote", "/usr/bin/defaults", ["read", "org.openremote", "enabled"]),
+            ("swapPref", "/usr/bin/defaults",
+             ["read", "org.unixnu.sheng.swap", "enabled"]),
+            ("topcpu", "/bin/ps", ["-Ao", "%cpu,comm", "-r"]),
+        ]
+        var results: [String: String] = [:]
+        func next(_ index: Int) {
+            guard index < jobs.count else {
+                let top = (results["topcpu"] ?? "")
+                    .components(separatedBy: "\n").prefix(8)
+                    .joined(separator: "\n")
+                let refresh = (results["refresh"] ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let refreshRate = Int(refresh) ?? 120 // 没设置按默认 120
+                let raw = """
+                === 胶囊内置诊断原始数据 ===
+                swap: \(results["swap"] ?? "读不到")
+                swap_pref: enabled=\((results["swapPref"] ?? "unset").trimmingCharacters(in: .whitespacesAndNewlines))
+                内存压力等级: \((results["memPressure"] ?? "未知").trimmingCharacters(in: .whitespacesAndNewlines))
+                loadavg: \((results["loadavg"] ?? "未知").trimmingCharacters(in: .whitespacesAndNewlines))
+                charger_diag: \(results["charger"] ?? "无此字段")
+                电量与电源: \(results["batt"] ?? "读不到")
+                powermode: \(results["powermode"] ?? "读不到")
+                刷新率偏好: \(refreshRate)Hz（面板上限120）
+                一键远程: enabled=\((results["remote"] ?? "unset").trimmingCharacters(in: .whitespacesAndNewlines))（密码不进诊断）
+                占用最高的进程:
+                \(top)
+                """
+                done(raw)
+                return
+            }
+            let job = jobs[index]
+            runCommand(job.1, job.2, timeout: 15) { output, _ in
+                results[job.0] = output
+                next(index + 1)
+            }
         }
-        if lines.isEmpty {
-            return "诊断完成，报告在桌面：sheng-诊断报告.txt"
+        next(0)
+    }
+
+    /// 诊断收尾：五项判断 + 导出桌面 + 大字体摘要 + 胶囊短提示。
+    private func finishDoctor(raw: String, source: String) {
+        doctorRunning = false
+        let judgments = Self.aiJudgment(from: raw)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let report = """
+        sheng 诊断报告（胶囊内置诊断）
+        时间：\(formatter.string(from: Date()))
+        来源：\(source)；判断为本机规则判断，不联网、不上传。
+        里面不含密码；含进程名和充电信息，介意的话先自己看一遍再发。
+
+        ===== 优化结论（卡顿 / swap / PD 充电 / 刷新率 / 远程）=====
+        \(judgments.joined(separator: "\n"))
+
+        ===== 原始诊断输出 =====
+        \(raw)
+        """
+        lastReportText = report
+        let path = exportReport(report)
+        lastReportPath = path
+        let pathLine = path.map { "报告已导出到桌面：\($0)" }
+            ?? "⚠️ 报告没能导出到桌面（桌面和主目录都写不进去），结论先看上面，腾点空间再诊断一次。"
+        say(path != nil ? "诊断完成，报告已导出到桌面。看大字摘要窗。"
+                        : "诊断完成，但报告没导出成功。看大字摘要窗。")
+        showSummary(judgments.joined(separator: "\n\n") + "\n\n" + pathLine)
+    }
+
+    /// 一键再次导出上次报告到桌面并显示路径；还没诊断过就先提示。
+    private func exportLastReport() {
+        guard let report = lastReportText else {
+            say("还没有诊断报告。先点「🩺 诊断」，跑完会自动导出到桌面。")
+            return
         }
-        return lines.prefix(3).joined(separator: "\n")
-            + "\n（完整报告在桌面）"
+        if let path = exportReport(report) {
+            lastReportPath = path
+            say("已导出到桌面：\((path as NSString).lastPathComponent)")
+            showSummary("报告已导出到桌面：\n\(path)\n\n"
+                        + Self.aiJudgment(from: report).joined(separator: "\n\n"))
+        } else {
+            say("⚠️ 导出失败：桌面和主目录都写不进去，腾点空间再试。")
+        }
+    }
+
+    /// 导出报告到桌面（带时间戳文件名，不覆盖旧报告）。
+    /// 桌面是符号链接时不往那里写（和 sheng-doctor.sh 同一安全线），
+    /// 改存主目录；桌面写失败也退回主目录。返回实际路径。
+    private func exportReport(_ text: String) -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let desktop = home.appendingPathComponent("Desktop")
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let name = "sheng-诊断报告-\(formatter.string(from: Date())).txt"
+        var candidates: [URL] = []
+        let desktopType = (try? FileManager.default.attributesOfItem(
+            atPath: desktop.path))?[.type] as? FileAttributeType
+        if desktopType != .typeSymbolicLink {
+            try? FileManager.default.createDirectory(
+                at: desktop, withIntermediateDirectories: true)
+            candidates.append(desktop)
+        }
+        candidates.append(home)
+        for dir in candidates {
+            let url = dir.appendingPathComponent(name)
+            if (try? text.write(to: url, atomically: true,
+                                encoding: .utf8)) != nil {
+                return url.path
+            }
+        }
+        return nil
+    }
+
+    /// 大字体摘要窗：20 号字、单独成窗，胶囊本体保持小巧。
+    /// 窗口可拖空白处移动（同 DragView），按钮区不拖。
+    private func showSummary(_ text: String) {
+        let visible = NSScreen.main?.visibleFrame
+        let width = min(540, (visible?.width ?? 800) - 16)
+        let height = min(470, (visible?.height ?? 700) - 16)
+        summaryPanel?.orderOut(nil)
+        let panel = makePanel(size: NSSize(width: width, height: height))
+        summaryPanel = panel
+        let root = DragView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        let backdrop = NSVisualEffectView(frame: root.bounds)
+        backdrop.material = .hudWindow
+        backdrop.blendingMode = .behindWindow
+        backdrop.state = .active
+        backdrop.wantsLayer = true
+        backdrop.layer?.cornerRadius = 18
+        backdrop.layer?.masksToBounds = true
+        root.addSubview(backdrop)
+
+        let title = NSTextField(labelWithString: "🩺 诊断结论（拖空白处可挪）")
+        title.frame = NSRect(x: 16, y: height - 44, width: width - 32, height: 32)
+        title.font = NSFont.boldSystemFont(ofSize: 22)
+        title.textColor = .labelColor
+        root.addSubview(title)
+
+        let body = NSTextField(wrappingLabelWithString: text)
+        body.frame = NSRect(x: 16, y: 64, width: width - 32,
+                            height: height - 44 - 64)
+        body.font = NSFont.systemFont(ofSize: 19)
+        body.textColor = .labelColor
+        body.maximumNumberOfLines = 0
+        body.lineBreakMode = .byWordWrapping
+        body.setAccessibilityLabel("诊断结论摘要")
+        root.addSubview(body)
+
+        func summaryButton(_ title: String, _ x: CGFloat, _ w: CGFloat,
+                           _ bg: NSColor, _ action: @escaping () -> Void) {
+            let btn = CapsuleButton(frame: NSRect(x: x, y: 12, width: w, height: 44))
+            btn.title = title
+            btn.style(background: bg, foreground: .white, fontSize: 17)
+            btn.onPress = action
+            root.addSubview(btn)
+        }
+        // 三颗按钮按窗宽均分，窄屏/竖屏也不会溢出窗外。
+        let btnW = (width - 32 - 24) / 3
+        summaryButton("关闭摘要", 16, btnW, .systemGray) { [weak self] in
+            self?.summaryPanel?.orderOut(nil)
+        }
+        summaryButton("再导出一份", 16 + btnW + 12, btnW, .systemTeal) { [weak self] in
+            self?.exportLastReport()
+        }
+        if let path = lastReportPath {
+            summaryButton("打开报告位置", 16 + (btnW + 12) * 2, btnW, .systemBlue) {
+                NSWorkspace.shared.activateFileViewerSelecting(
+                    [URL(fileURLWithPath: path)])
+            }
+        }
+        panel.contentView = root
+        if let visible {
+            panel.setFrameOrigin(NSPoint(x: visible.midX - width / 2,
+                                         y: visible.midY - height / 2))
+        }
+        clampToScreen(panel)
+        panel.orderFrontRegardless()
+    }
+
+    // MARK: 本机规则判断（五项逐项给结论和优化建议）
+
+    private static func firstNumber(pattern: String, in text: String) -> Double? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(
+                in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return Double(text[range])
+    }
+
+    private static func cpuPercent(of keyword: String, in text: String) -> Double {
+        for line in text.components(separatedBy: "\n")
+        where line.contains(keyword) {
+            if let value = firstNumber(pattern: "^\\s*([0-9.]+)",
+                                       in: line) {
+                return value
+            }
+        }
+        return 0
+    }
+
+    /// 从诊断原始输出判断五项。读不到证据就明说读不到，
+    /// 绝不凭空下结论；充电/刷新只给排查建议，不乱改参数。
+    private static func aiJudgment(from raw: String) -> [String] {
+        var items: [String] = []
+
+        // 1) 卡顿
+        let installd = cpuPercent(of: "system_installd", in: raw)
+        let mds = max(cpuPercent(of: "mdworker", in: raw),
+                      cpuPercent(of: "mds", in: raw))
+        let pressure = firstNumber(pattern: "内存压力等级[:：]\\s*([0-9.]+)",
+                                   in: raw) ?? 0
+        let load = firstNumber(pattern: "loadavg[^0-9]*([0-9.]+)", in: raw) ?? 0
+        let lowPower = raw.contains("powermode: 1")
+            || raw.contains("powermode 1")
+        if installd >= 50 {
+            items.append("卡顿：系统正在首次安装/校验（system_installd "
+                         + "\(Int(installd))%），这是新装后常见的卡。优化：插电放 "
+                         + "30-60 分钟等它跑完，不要杀进程、不要关机。")
+        } else if mds >= 50 {
+            items.append("卡顿：系统在后台建搜索索引（Spotlight \(Int(mds))%），"
+                         + "新装/更新后常见。优化：插上充电器放着别关机，跑完自己会好。")
+        } else if pressure >= 2 {
+            items.append("卡顿：内存压力大（等级 \(Int(pressure))）。"
+                         + "优化：关掉几个不用了的应用再试，仍卡重启一次。")
+        } else if load > 8 {
+            items.append("卡顿：系统负载很高（load 约 \(load)）。"
+                         + "优化：看报告里占用最高的进程，关掉不用了的；刚开机先等几分钟。")
+        } else if lowPower {
+            items.append("卡顿：低电量模式开着，会限性能、可能降刷新率。"
+                         + "优化：感觉卡先关低电量模式再试。")
+        } else {
+            items.append("卡顿：没看到明显卡顿源（安装校验/索引/内存压力/负载都正常）。"
+                         + "若仍卡：先重启一次，还卡把本报告发给帮你的人。")
+        }
+
+        // 2) swap（硬盘当内存）
+        let swapTotal = firstNumber(pattern: "total = ([0-9.]+)M", in: raw)
+        let swapUsed = firstNumber(pattern: "used = ([0-9.]+)M", in: raw) ?? 0
+        if let total = swapTotal, total <= 0 {
+            items.append("swap：还没启用（total=0），内存满时应用可能被杀。"
+                         + "优化：开启动态 swap（上限 32GiB 按需增长），"
+                         + "跑 sheng-tools 里的 swap 开启项。")
+        } else if swapUsed >= 1024 {
+            items.append("swap：已用约 \(Int(swapUsed))MB，内存不够在用硬盘当内存，"
+                         + "所以卡。优化：关掉不用了的应用，或重启一次。")
+        } else if swapTotal != nil {
+            items.append("swap：已启用、已用约 \(Int(swapUsed))MB，动态管理正常，不用动。")
+        } else {
+            items.append("swap：读不到 swap 数据，无法判断。把本报告发给帮你的人看。")
+        }
+
+        // 3) PD 充电
+        let mv = firstNumber(pattern: "mv=([0-9.]+)", in: raw)
+        let ma = firstNumber(pattern: "ma=([0-9.]+)", in: raw)
+        let charging = raw.contains("AC Power") || raw.contains("on=1")
+            || raw.contains("charging")
+        if let mv, mv >= 9000 {
+            items.append("PD 充电：快充已谈上（\(Int(mv))mV"
+                         + (ma.map { "/\(Int($0))mA" } ?? "") + "），充电正常。")
+        } else if let mv, mv >= 4000, charging {
+            items.append("PD 充电：⚠️ 没谈上快充，现在约 \(Int(mv))mV 慢充。"
+                         + "优化排查：拔线等 10 秒翻面重插，原装 120W 头+原装线直连；"
+                         + "还不行带本报告和 log-power=1 日志报上游，不要乱改充电参数。")
+        } else if mv != nil, !charging {
+            items.append("PD 充电：当前没在充电，判断不了 PD。"
+                         + "插上原装 PD 充电头再点一次诊断。")
+        } else {
+            items.append("PD 充电：读不到充电遥测，无法判断是否谈上 PD。"
+                         + "充电慢的话先换原装头+原装线直连试，不要乱改充电参数。")
+        }
+
+        // 4) 刷新率
+        let rate = firstNumber(pattern: "刷新率偏好[:：]\\s*([0-9.]+)Hz",
+                               in: raw)
+        if let rate, rate >= 120 {
+            items.append("刷新率：120Hz 已是本机最高档（面板上限 120），不用动。"
+                         + "144Hz 是别的平板规格，本机硬超会花屏，不做。")
+        } else if let rate {
+            items.append("刷新率：现在 \(Int(rate))Hz 是省电档。"
+                         + "优化：想最流畅切回 120Hz（平板助手点「刷新率」）。")
+        } else {
+            items.append("刷新率：读不到偏好，按默认 120Hz 锁定理解；"
+                         + "觉得不流畅先关低电量模式。")
+        }
+
+        // 5) 远程
+        if raw.contains("一键远程: enabled=1")
+            || raw.contains("一键远程: enabled=true")
+            || raw.contains("一键远程: enabled=yes") {
+            items.append("远程：一键远程开着。确认只用自己的 Tailscale/账号连接，"
+                         + "用完记得关；USB 串口是另一种连接，只看状态不暴露网络。")
+        } else if raw.contains("一键远程") {
+            items.append("远程：一键远程没开（默认关是安全的）。"
+                         + "需要远程时再开，用完关掉；也可以用 USB 串口连接。")
+        } else {
+            items.append("远程：读不到一键远程状态。默认应为关闭，"
+                         + "不确定就到平板助手里看一眼开关。")
+        }
+        return items
     }
 
     /// 状态：优先打开状态小助手；没装就先用大字体报电量。
