@@ -9,7 +9,13 @@
 # /private/var/vm（或 /System/Volumes/VM 卷）建 swapfile，用完自动回收。
 # 不要手动 dd/mkfile 造假 swapfile，内核不会用；不要删正在用的 swapfile；
 # 也不要为了「验证」去故意吃满内存逼 swap（会卡死/杀应用）。
-# 用法：swap-builtin.sh [status|enable|disable|desktop]，默认 status。
+# 用法：swap-builtin.sh [status|enable|disable|desktop|pressure|optimize]，默认 status。
+# 针对本机优化（小米平板 6S Pro 16GB/1TB，mac 卷约 821GiB）：
+# 32GiB=内存 2 倍、占 mac 卷约 3.9%，足够浏览器+虚拟机+大应用突发；
+# 再大只会让系统长时间 thrashing（反复换页卡死）并磨盘，再小（<=16）
+# 突发时应用易被杀。注意：cap 是建议上限/磁盘守卫线，dynamic_pager
+# 没有硬上限参数，真正用量由内核按内存压力动态决定，脚本不假装能封顶；
+# 用量逼近 cap 时桌面小部件与 pressure 子命令会明确提醒关应用。
 # desktop=桌面小部件/胶囊用的机器可读一行状态（开关+用量+诊断码）。
 # 安全：只动 macOS 自己的 Data/VM 卷，绝不碰安卓 userdata 分区；
 # 磁盘剩余不足 64GiB 时拒绝启用（32GiB 上限 + 32GiB 保留，防爆盘）；
@@ -26,7 +32,11 @@
 set -u
 CMD=${1:-status}
 CAP_GIB=${SHENG_SWAP_CAP_GIB:-32}
-MIN_FREE_GIB=64
+# cap 合法化：非数字或超出 8-64 一律回落本机最优 32，防误设爆盘/过小
+case "$CAP_GIB" in ''|*[!0-9]*) CAP_GIB=32 ;; esac
+if [ "$CAP_GIB" -lt 8 ] || [ "$CAP_GIB" -gt 64 ]; then CAP_GIB=32; fi
+# 磁盘守卫：至少 cap + 32GiB 系统保留（cap=32 时即原 64GiB 线）
+MIN_FREE_GIB=$((CAP_GIB + 32))
 DOMAIN=org.unixnu.sheng.swap
 # 路径/工具可覆盖（仅供自检假环境模拟，真机用默认值）
 PLIST=${SHENG_SWAP_PLIST:-/System/Library/LaunchDaemons/com.apple.dynamic_pager.plist}
@@ -104,6 +114,26 @@ installd_cpu() {
   _cpu=$(ps -o %cpu= -p "$_pid" 2>/dev/null | tr -d ' ' | cut -d. -f1)
   case "$_cpu" in ''|*[!0-9]*) echo unknown ;; *) echo "$_cpu" ;; esac
 }
+# 内存压力等级：1=正常 2=警告 4=危急（kern.memorystatus_vm_pressure_level）；
+# 读不到输出 unknown，不编造。swap 由内核按压力自动触发，脚本只判断/提醒，
+# 绝不故意吃满内存逼 swap（会卡死/杀应用）。
+pressure_level() {
+  _v=$("$SYSCTL" -n kern.memorystatus_vm_pressure_level 2>/dev/null | tr -d ' ')
+  case "$_v" in 1|2|4) echo "$_v" ;; *) echo unknown ;; esac
+}
+swap_used_mb() {
+  _u=$(swap_usage | sed -n 's/.*used = \([0-9.]*\)M.*/\1/p' | cut -d. -f1)
+  num_or_0 "$_u"
+}
+# AI/桌面可读建议：ok|watch|close-apps|critical|off
+swap_advice() {
+  _u=$(swap_used_mb); _p=$(pressure_level)
+  if ! pager_running; then echo off; return; fi
+  if [ "$_p" = 4 ] || [ "$_u" -ge $((CAP_GIB * 1024 * 3 / 4)) ]; then echo critical
+  elif [ "$_p" = 2 ] || [ "$_u" -ge 8192 ]; then echo close-apps
+  elif [ "$_u" -ge 2048 ]; then echo watch
+  else echo ok; fi
+}
 pref_enabled() { user_defaults read "$DOMAIN" enabled 2>/dev/null || echo unknown; }
 pref_cap() { user_defaults read "$DOMAIN" cap_gib 2>/dev/null || echo unknown; }
 
@@ -144,6 +174,8 @@ diagnose() { # 输出结论行；$1=上下文 status/enable
   echo "SWAP_PREF_ENABLED=$(pref_enabled)"
   echo "SWAP_PREF_CAP_GIB=$(pref_cap)"
   echo "SWAP_VM_VOLUME=$(vm_volume_state)"
+  echo "SWAP_PRESSURE_LEVEL=$(pressure_level)"
+  echo "SWAP_ADVICE=$(swap_advice)"
 }
 
 status() {
@@ -155,7 +187,9 @@ status() {
   echo "$VM_DIR：$(vm_dir_state)"
   ls -lh "$VM_DIR"/swapfile* "$VM_VOLUME"/swapfile* 2>/dev/null \
     || echo "swapfile：暂无（内存够时没有是正常的，不要手动造假文件）"
-  echo "磁盘剩余：约 $(free_gib) GiB"
+  echo "磁盘剩余：约 $(free_gib) GiB（守卫线 ${MIN_FREE_GIB}GiB=上限${CAP_GIB}+保留32）"
+  echo "内存压力等级：$(pressure_level)（1正常/2警告/4危急/unknown读不到），建议：$(swap_advice)"
+  echo "本机画像：16GB 内存/1TB，mac 卷约 821GiB；32GiB 上限为内存 2 倍、占卷约 3.9%，动态增长不预占。"
   _cpu=$(installd_cpu)
   echo "system_installd CPU：${_cpu}%（高占用时等它忙完再 enable，不杀它）"
   diagnose status
@@ -303,8 +337,35 @@ desktop() {
   elif pager_running && [ "$_t" -gt 0 ]; then _s=active
   elif pager_running; then _s=idle
   else _s=off; fi
-  echo "SWAP_DESKTOP state=$_s used_mb=$_u total_mb=$_t cap_gib=$CAP_GIB pager=$(pager_running && echo running || echo not-running) pref=$(pref_enabled)"
+  echo "SWAP_DESKTOP state=$_s used_mb=$_u total_mb=$_t cap_gib=$CAP_GIB pager=$(pager_running && echo running || echo not-running) pref=$(pref_enabled) pressure=$(pressure_level) advice=$(swap_advice) free_gib=$(num_or_0 "$(free_gib)")"
   diagnose status | grep -E '^(结论：|SWAP_DIAG_CODE=)' || true
+}
+
+# pressure：只读判断内存压力与 swap 触发情况，给 AI/胶囊一行结论
+pressure() {
+  echo "SWAP_PRESSURE level=$(pressure_level) used_mb=$(swap_used_mb) total_mb=$(num_or_0 "$(swap_total_mb)") cap_gib=$CAP_GIB advice=$(swap_advice) pager=$(pager_running && echo running || echo not-running)"
+  case "$(swap_advice)" in
+    ok) echo "结论：内存压力正常，swap 空闲或轻用，不用管。" ;;
+    watch) echo "结论：swap 已借 2GiB 以上，留意大应用，别再开虚拟机类重活。" ;;
+    close-apps) echo "结论：内存压力警告或 swap 借 8GiB 以上，建议关掉不用的大应用。" ;;
+    critical) echo "结论：内存危急或 swap 逼近上限，立刻关大应用并保存工作，防应用被系统杀。" ;;
+    off) echo "结论：swap 没启用，运行 enable 开启（桌面小部件点「开启 swap」也可以）。" ;;
+  esac
+}
+
+# optimize：本机最优预置一键落盘（偏好+桌面可见+enable），幂等可重跑；
+# 不覆盖用户已明确隐藏小部件的选择（只在没设过时写可见）。
+optimize() {
+  user_defaults write "$DOMAIN" enabled -bool true 2>/dev/null || true
+  user_defaults write "$DOMAIN" cap_gib -int "$CAP_GIB" 2>/dev/null || true
+  if ! user_defaults read local.sheng.status-monitor swapWidgetVisible >/dev/null 2>&1; then
+    user_defaults write local.sheng.status-monitor swapWidgetVisible -bool true 2>/dev/null || true
+    echo "STEP desktop-widget=visible-default"
+  else
+    echo "STEP desktop-widget=keep-user-choice"
+  fi
+  echo "STEP prefs=enabled cap_gib=$CAP_GIB"
+  enable
 }
 
 case "$CMD" in
@@ -312,5 +373,7 @@ case "$CMD" in
   enable) enable ;;
   disable) disable ;;
   desktop) desktop ;;
-  *) echo "用法：swap-builtin.sh [status|enable|disable|desktop]" >&2; exit 2 ;;
+  pressure) pressure ;;
+  optimize) optimize ;;
+  *) echo "用法：swap-builtin.sh [status|enable|disable|desktop|pressure|optimize]" >&2; exit 2 ;;
 esac
