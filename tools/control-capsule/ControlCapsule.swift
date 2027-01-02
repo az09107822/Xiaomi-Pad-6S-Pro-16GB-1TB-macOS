@@ -29,7 +29,9 @@
 //   7. 拖动修复：命中测试只让按钮吃自己的点击，其余空白/提示区
 //      全部归拖动底板；按钮 mouseDown 不再用事件循环吞掉拖动/抬手
 //      事件，拖动中实时夹屏、松手存位置。
-//   8. 诊断内置：结论按卡顿/swap/PD 充电/刷新率/远程五项逐项判断，
+//   8. swap 桌面可见：胶囊上常显 swap 状态条（未启用/已启用/用量），
+//      点一下未启用就开启、已启用就诊断；菜单也有开启/诊断入口。
+//   9. 诊断内置：结论按卡顿/swap/PD 充电/刷新率/远程五项逐项判断，
 //      大字体摘要单独成窗，完整报告一键导出桌面并显示路径。
 //   6. 与虚拟键盘互通显隐（DistributedNotificationCenter，通知名见下
 //      常量）：键盘显示时胶囊自动收起为左下角小按钮，键盘收起后
@@ -220,6 +222,9 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
     /// 两次确认状态（锁屏/亮度设置）：动作名 + 过期时间。
     private var pendingConfirm: (action: String, expiry: Date)?
     private var doctorRunning = false
+    private var swapButton: CapsuleButton?
+    private var swapBusy = false
+    private var swapIsOn = false
     /// 诊断大字体摘要窗（单独成窗，胶囊本体保持小巧）。
     private var summaryPanel: NonActivatingPanel?
     /// 上次诊断的完整报告与导出路径（菜单可再次导出/查看路径）。
@@ -308,6 +313,7 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
             if self.shouldShowCapsule && !self.panel.isVisible {
                 self.panel.orderFrontRegardless()
             }
+            self.refreshSwapStrip() // swap 状态条常显更新（只读 sysctl）
         }
         pollTimer?.tolerance = 2 // 降待机唤醒
         NotificationCenter.default.addObserver(
@@ -336,6 +342,10 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "胶囊变小 / 变大", action: #selector(menuToggleSize),
                      keyEquivalent: "")
         menu.addItem(.separator())
+        menu.addItem(withTitle: "开启 swap（硬盘当内存）", action: #selector(menuSwapEnable),
+                     keyEquivalent: "")
+        menu.addItem(withTitle: "swap 诊断", action: #selector(menuSwapDiagnose),
+                     keyEquivalent: "")
         menu.addItem(withTitle: "运行诊断并导出到桌面", action: #selector(menuRunDoctor),
                      keyEquivalent: "")
         menu.addItem(withTitle: "再次导出上次诊断报告", action: #selector(menuExportLast),
@@ -354,6 +364,8 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
         resetCapsulePosition()
     }
     @objc private func menuToggleSize() { toggleCapsuleSize() }
+    @objc private func menuSwapEnable() { showCapsule(); swapEnable() }
+    @objc private func menuSwapDiagnose() { showCapsule(); swapDiagnose() }
     @objc private func menuRunDoctor() {
         showCapsule()
         runDoctor()
@@ -410,7 +422,8 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
         // 六个按钮改 3 列×2 行：单排六个在 384 宽下每颗只有约 55 宽，
         // 字必然挤没；3×2 每颗约 118×46，17 号字读得清、也点得准。
         // 高度因此不跟着减半（约 172），面积约为旧版一半。
-        let height = gap + messageHeight + gap
+        let swapHeight: CGFloat = 44 * cs // swap 状态条（桌面可见，点击开启/诊断）
+        let height = gap + messageHeight + gap + swapHeight + gap
             + buttonHeight + gap + buttonHeight + gap
 
         let oldOrigin = panel?.frame.origin
@@ -482,6 +495,20 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
             ("☀ 亮度", .systemYellow, .black,
              { [weak self] in self?.brightnessHint() }),
         ]
+        // swap 状态条：整宽一颗，显示开关状态+用量；未启用点它开启，
+        // 已启用点它诊断。颜色：未启用橙、已启用绿、读不到灰。
+        let swapBtn = CapsuleButton(frame: NSRect(
+            x: gap, y: gap + (buttonHeight + gap) * 2, width: width - gap * 2,
+            height: swapHeight))
+        swapBtn.title = "swap 硬盘内存：--（点我开启/诊断）"
+        swapBtn.setAccessibilityLabel("swap 硬盘内存状态，点击开启或诊断")
+        swapBtn.style(background: .systemGray, foreground: .white,
+                      fontSize: max(14, 15 * cs))
+        swapBtn.onPress = { [weak self] in self?.swapStripTapped() }
+        root.addSubview(swapBtn)
+        swapButton = swapBtn
+        refreshSwapStrip()
+
         let columns = 3
         let cell = (width - gap * CGFloat(columns + 1)) / CGFloat(columns)
         for (index, def) in defs.enumerated() {
@@ -755,6 +782,85 @@ final class CapsuleController: NSObject, NSApplicationDelegate {
         }
         launch(url, displayName: "切到安卓",
                doneMessage: "已打开「切到安卓」。看它的提示确认，取消也不会重启。")
+    }
+
+    // MARK: swap 状态条（桌面可见，点击开启/诊断）
+
+    /// 读 vm.swapusage（sysctl 只读，失败返回 nil 不编数）
+    private func readSwapUsage() -> (used: UInt64, total: UInt64)? {
+        var buf = [UInt64](repeating: 0, count: 4)
+        var size = buf.count * MemoryLayout<UInt64>.size
+        let ok = buf.withUnsafeMutableBufferPointer { ptr -> Bool in
+            sysctlbyname("vm.swapusage", ptr.baseAddress, &size, nil, 0) == 0
+        }
+        guard ok, size >= 24 else { return nil }
+        return (used: buf[2], total: buf[0])
+    }
+    private func refreshSwapStrip() {
+        guard let btn = swapButton, !swapBusy else { return }
+        let cs = capsuleScale
+        func setStrip(_ title: String, _ bg: NSColor, _ fg: NSColor = .white) {
+            btn.title = title
+            btn.style(background: bg, foreground: fg, fontSize: max(14, 15 * cs))
+        }
+        guard let s = readSwapUsage() else {
+            swapIsOn = false
+            setStrip("swap 硬盘内存：读不到（点我诊断）", .systemGray)
+            return
+        }
+        let gb = { (b: UInt64) in String(format: "%.1fGB", Double(b) / 1_073_741_824.0) }
+        if s.total == 0 {
+            // total=0 可能是未启用或已启用空闲；胶囊不假装，点诊断分清，
+            // 但按钮动作按开启走（enable 对已启用空闲也是安全的读回确认）。
+            swapIsOn = false
+            setStrip("swap 硬盘内存：未启用/空闲（点我开启）", .systemOrange, .black)
+        } else if s.used == 0 {
+            swapIsOn = true
+            setStrip("swap 硬盘内存：已启用·空闲（点我诊断）", .systemGreen)
+        } else {
+            swapIsOn = true
+            setStrip("swap 已启用：已用 \(gb(s.used))/\(gb(s.total))（点我诊断）",
+                     s.used >= 2 * 1_073_741_824 ? .systemOrange : .systemGreen,
+                     s.used >= 2 * 1_073_741_824 ? .black : .white)
+        }
+    }
+    private func swapStripTapped() {
+        if swapIsOn { swapDiagnose() } else { swapEnable() }
+    }
+    private func findSwapScript() -> URL? {
+        findTool(["oppo-adapt/swap.sh", "swap.sh", "scripts/oppo-adapt/swap.sh"])
+    }
+    private func swapEnable() {
+        if swapBusy { say("swap 正在处理，请等几秒，不要重复点。"); return }
+        guard let url = findSwapScript() else { notFound("swap.sh"); return }
+        swapBusy = true
+        say("正在开启 swap（硬盘当内存），请等几秒……")
+        runCommand("/bin/sh", [url.path, "enable"], timeout: 90) { [weak self] out, status in
+            guard let self else { return }
+            self.swapBusy = false
+            self.refreshSwapStrip()
+            if status == 0 {
+                self.say("swap 已开启。内存不够时自动借硬盘，上限约 32GiB。")
+            } else {
+                let code = out.components(separatedBy: "\n")
+                    .first(where: { $0.contains("SWAP_DIAG_CODE=") }) ?? "无诊断码"
+                self.say("swap 没开起来（\(code)）。点「🩺 诊断」导出报告发给帮你的人。")
+                self.showSummary("swap 没开起来\n\n\(out)")
+            }
+        }
+    }
+    private func swapDiagnose() {
+        if swapBusy { say("swap 正在处理，请等几秒，不要重复点。"); return }
+        guard let url = findSwapScript() else { notFound("swap.sh"); return }
+        swapBusy = true
+        say("正在诊断 swap，请等几秒……")
+        runCommand("/bin/sh", [url.path, "status"], timeout: 60) { [weak self] out, _ in
+            guard let self else { return }
+            self.swapBusy = false
+            self.refreshSwapStrip()
+            self.say("swap 诊断完成，看大字摘要窗。")
+            self.showSummary("swap 诊断\n\n\(out)")
+        }
     }
 
     /// 诊断内置胶囊：优先跑已有的 sheng-doctor.sh（采集最全）；
