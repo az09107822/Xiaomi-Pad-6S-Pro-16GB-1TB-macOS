@@ -33,6 +33,9 @@
 //  11. 停靠/悬浮两形态（借鉴 iPadOS 键盘停靠底部与悬浮小键盘两种形态）：
 //      停靠 = 贴屏幕底部、占满可见宽度、不可拖动；悬浮 = 可拖动小窗。
 //      两种形态下“✕ 关闭”都在顶栏最右、永远可用，面板永不抢焦点。
+//  13. 继续缩小（fix2）：最大档就是旧最小档 785 宽，默认约 650 宽，
+//      「变小」在 1.00/0.90/0.83/0.80/0.70 五档循环，字号有 13 下限
+//      保证可读；旧版存的大小倍率一次性迁移到新默认，不再回到旧大尺寸。
 //  12. 与控制胶囊互通显隐（DistributedNotificationCenter，通知名见下
 //      常量）：收起小按钮固定在屏幕右下角，胶囊的小按钮在左下角，
 //      两者永不重叠；键盘显示时胶囊自动收起为小按钮，键盘收起后
@@ -393,10 +396,39 @@ final class KeyboardController: NSObject, NSApplicationDelegate {
     /// 它兜底清理：定时器在事件跟踪/系统休眠等情况下没准时
     /// 触发时，修饰键也不会一直卡着。
     private var oneShotDeadline: Date?
-    /// 键盘大小倍率（大/小两档），记住上次选择。
+    /// 键盘大小档位（fix2 继续缩小）：最大档 = 旧最小档 785 宽，
+    /// 默认 0.83 档约 650 宽（785×0.83≈652）。点「变小」按
+    /// 1.00→0.90→0.83→0.80→0.70→1.00 循环，记住上次选择。
+    static let scaleSteps: [CGFloat] = [0.70, 0.80, 0.83, 0.90, 1.00]
+    static let defaultScale: CGFloat = 0.83
+    static let maxKeyboardWidth: CGFloat = 785
     private var scale: CGFloat {
-        get { let v = CGFloat(UserDefaults.standard.double(forKey: "scale")); return v > 0 ? min(max(v, 1.0), 1.08) : 1.0 }
-        set { UserDefaults.standard.set(Double(newValue), forKey: "scale") }
+        get {
+            let v = CGFloat(UserDefaults.standard.double(forKey: "scale"))
+            guard v > 0 else { return Self.defaultScale }
+            return Self.snapScale(v)
+        }
+        set { UserDefaults.standard.set(Double(Self.snapScale(newValue)), forKey: "scale") }
+    }
+
+    /// 旧存值钳制 + 吸附：旧版 1.00~1.08（更早还有 1.18）一律钳到
+    /// 新上限 1.00（即 785 宽），低于下限钳到 0.70，非档位值吸附到
+    /// 最近一档。任何路径都不会再回到旧大尺寸。
+    static func snapScale(_ v: CGFloat) -> CGFloat {
+        let clamped = min(max(v, scaleSteps.first ?? 0.70),
+                          scaleSteps.last ?? 1.00)
+        return scaleSteps.min(by: { abs($0 - clamped) < abs($1 - clamped) })
+            ?? defaultScale
+    }
+
+    /// 一次性迁移：旧版存的 1.00 是旧默认/旧最小，若直接沿用会变成
+    /// 新最大档常驻，和「默认更小」相悖。没迁移过就落到新默认
+    /// 约 650 宽并写标记；迁移后尊重用户自己选的档位，不再重置。
+    private func migrateScaleIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: "scaleV2Migrated") else { return }
+        defaults.set(Double(Self.defaultScale), forKey: "scale")
+        defaults.set(true, forKey: "scaleV2Migrated")
     }
     /// 停靠（true，贴底部占满宽度）/ 悬浮（false，可拖动），记住上次选择。
     private var docked: Bool {
@@ -417,7 +449,7 @@ final class KeyboardController: NSObject, NSApplicationDelegate {
     // MARK: 生命周期
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if scale <= 0 { scale = 1.0 }
+        migrateScaleIfNeeded() // 旧大小倍率迁移到新默认约 650 宽（只做一次）
         buildStatusItem()
         buildOrb()
         buildKeyboard()
@@ -477,6 +509,8 @@ final class KeyboardController: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "收起键盘", action: #selector(menuHide), keyEquivalent: "")
         menu.addItem(withTitle: "切换停靠 / 悬浮", action: #selector(menuToggleDock),
                      keyEquivalent: "")
+        menu.addItem(withTitle: "键盘变小一档（最小后再点回最大）",
+                     action: #selector(menuCycleSize), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "打开辅助功能设置（授权）",
                      action: #selector(menuOpenAccessibility), keyEquivalent: "")
@@ -489,43 +523,49 @@ final class KeyboardController: NSObject, NSApplicationDelegate {
     @objc private func menuShow() { showKeyboard() }
     @objc private func menuHide() { minimizeKeyboard() }
     @objc private func menuToggleDock() { toggleDock() }
+    @objc private func menuCycleSize() { toggleSize() }
     @objc private func menuOpenAccessibility() { openAccessibilitySettings() }
     @objc private func menuQuit() { NSApp.terminate(nil) } // 正常退出，LaunchAgent 不会拉起
 
     // MARK: 收起后的小按钮（屏幕右下角大按钮，点它键盘回来）
 
-    // 尺寸按物理大小等比缩小：OPPO Pad Mini 8.8" 2520x1680 344ppi，
-    // 小米平板6S Pro 12.4" 3048x2032 294ppi（macOS 2x逻辑1524x1016）。
-    // 同一物理尺寸系数 = 294/344 ≈ 0.855；用户再要求等比例调小约10%（×0.9），
-    // 默认宽872→785，变大步进1.18→1.08，不再回到旧大尺寸。
+    // 尺寸一路等比缩小：物理系数 294/344≈0.855 后又调小约 10% 到
+    // 785 宽；fix2 再继续缩小，785 成为最大档、默认约 650 宽。
+    // 收起小按钮同步缩小到 88×44，字号 16 仍可读、高度够点。
     private func buildOrb() {
-        orbPanel = makePanel(size: NSSize(width: 102, height: 50))
-        let button = BigKeyButton(frame: NSRect(x: 0, y: 0, width: 102, height: 50))
+        orbPanel = makePanel(size: NSSize(width: 88, height: 44))
+        let button = BigKeyButton(frame: NSRect(x: 0, y: 0, width: 88, height: 44))
         button.title = "⌨ 键盘"
-        button.style(background: NSColor.systemBlue, foreground: .white, fontSize: 19)
+        button.style(background: NSColor.systemBlue, foreground: .white, fontSize: 16)
         button.onPress = { [weak self] in self?.showKeyboard() }
         orbPanel.contentView = button
         positionOrb()
     }
 
-    /// 收起小按钮的固定位置：可见区右下角（113x55，右边距/下边距 16）。
+    /// 收起小按钮的固定位置：可见区右下角（88x44，右边距/下边距 16）。
     /// 胶囊的小按钮固定在左下角（x = v.minX + 16），两者永不重叠。
     /// 小按钮不可拖动，每次收起/屏幕变化都回到这里，保证错开不漂移。
     private func positionOrb() {
         guard let orbPanel, let screen = NSScreen.main else { return }
         let v = screen.visibleFrame
-        orbPanel.setFrameOrigin(NSPoint(x: v.maxX - 118, y: v.minY + 16))
+        orbPanel.setFrameOrigin(NSPoint(x: v.maxX - 104, y: v.minY + 16))
     }
 
     // MARK: 键盘本体
 
     private func buildKeyboard() {
         let s = scale
-        // 悬浮：宽度不超过屏幕可见宽度，窄屏/竖屏时自动缩小，保证关闭按钮在屏内。
-        // 停靠：占满可见宽度贴底部（iPadOS 停靠键盘形态），变大/变小只影响高度。
+        // 宽度上限就是旧最小档 785（新最大档），默认 0.83 档约 652 宽；
+        // 窄屏/竖屏时再按屏幕宽度缩小，保证关闭按钮在屏内。
+        // 停靠形态同样受 785 上限约束：贴底部居中，不再占满整屏宽度，
+        // 否则停靠一下就回到旧大尺寸，和继续缩小相悖。
         let visible = NSScreen.main?.visibleFrame
         let screenWidth = visible?.width ?? 1200
-        let width = docked ? screenWidth : min(785 * s, screenWidth - 16)
+        let width = min(Self.maxKeyboardWidth * s, screenWidth - 16)
+        // 字号随档位缩小但有 13 下限：最小档（约 550 宽）也读得清。
+        let keyFont = max(13, min(20, 20 * s + 2))
+        let longKeyFont = max(13, min(15, 15 * s + 2))
+        let barFont = max(13, min(16, 16 * s + 1))
         let unit = width / 14.0            // 每行约 14 个键宽
         let gap: CGFloat = 5
         let topBarHeight: CGFloat = 45
@@ -540,7 +580,9 @@ final class KeyboardController: NSObject, NSApplicationDelegate {
                 + (shortH + gap) * 2
                 + CGFloat(keyRows.count) * (keyH + gap) + gap * 3
         }
-        var fitScale = s
+        // 高度跟随缩小，但不低于 0.78 档的高度：最小档键高仍约 37，
+        // 手指点得准，不会为了变小把键压成一条缝。
+        var fitScale = max(s, 0.78)
         if let visibleHeight = visible?.height {
             var guardCount = 0
             while layoutHeight(fitScale) > visibleHeight, guardCount < 4 {
@@ -572,11 +614,16 @@ final class KeyboardController: NSObject, NSApplicationDelegate {
         // 关闭按钮在最右、最大、红色，两种形态下位置不变、永远可用。
         let topY = height - topBarHeight
         let dragBar = DragBarView(frame: NSRect(x: 0, y: topY, width: width, height: topBarHeight))
-        dragBar.titleText = docked ? "虚拟键盘（已停靠底部）" : "虚拟键盘（按住这里拖动）"
+        dragBar.titleText = docked ? "虚拟键盘（已停靠底部）"
+            : (width < 620 ? "键盘（拖这里）" : "虚拟键盘（按住这里拖动）")
         dragBar.draggable = !docked
         root.addSubview(dragBar)
 
-        let closeW: CGFloat = 113, minW: CGFloat = 113, sizeW: CGFloat = 89, dockW: CGFloat = 113
+        // 顶栏按钮随档位收窄（下限 0.82 倍），最小档也给拖动标题留位置；
+        // 高度保持 44 好点，字号走 barFont（下限 13）。
+        let topFactor = max(0.82, s)
+        let closeW: CGFloat = 113 * topFactor, minW: CGFloat = 113 * topFactor
+        let sizeW: CGFloat = 96 * topFactor, dockW: CGFloat = 113 * topFactor
         let btnH: CGFloat = 44 // 高44好点防误触（顶栏45内）
         let btnY = topY + (topBarHeight - btnH) / 2
         var rightEdge = width - 10
@@ -590,22 +637,25 @@ final class KeyboardController: NSObject, NSApplicationDelegate {
             root.addSubview(btn)
             return btn
         }
-        let closeBtn = topButton("✕ 关闭", closeW, .systemRed, .white, 19)
+        let closeBtn = topButton("✕ 关闭", closeW, .systemRed, .white, max(15, barFont + 2))
         closeBtn.onPress = { [weak self] in self?.closeKeyboard() }
-        let minBtn = topButton("— 收起", minW, NSColor(white: 0.85, alpha: 1), .black, 19)
+        let minBtn = topButton("— 收起", minW, NSColor(white: 0.85, alpha: 1), .black, max(15, barFont + 2))
         minBtn.onPress = { [weak self] in self?.minimizeKeyboard() }
-        let sizeBtn = topButton(s > 1.04 ? "变小" : "变大", sizeW,
-                                NSColor(white: 0.85, alpha: 1), .black, 17)
+        // 按钮写明当前档位百分比；到最小档后标题变「变大」，点它回最大档。
+        let sizeBtn = topButton(
+            (s <= (Self.scaleSteps.first ?? 0.70) ? "变大 " : "变小 ")
+                + "\(Int((s * 100).rounded()))%",
+            sizeW, NSColor(white: 0.85, alpha: 1), .black, barFont)
         sizeBtn.onPress = { [weak self] in self?.toggleSize() }
         let dockBtn = topButton(docked ? "悬浮" : "停靠底部", dockW,
-                                NSColor(white: 0.85, alpha: 1), .black, 17)
+                                NSColor(white: 0.85, alpha: 1), .black, barFont)
         dockBtn.onPress = { [weak self] in self?.toggleDock() }
 
         // —— 状态栏：一行大白话（授权/输入法/目标 App）——
         statusLabel = NSTextField(labelWithString: "")
         statusLabel.frame = NSRect(x: 14, y: topY - statusHeight,
                                    width: width - 28, height: statusHeight)
-        statusLabel.font = NSFont.systemFont(ofSize: 16)
+        statusLabel.font = NSFont.systemFont(ofSize: barFont) // 下限 13
         statusLabel.textColor = .labelColor
         statusLabel.lineBreakMode = .byTruncatingTail
         root.addSubview(statusLabel)
@@ -631,9 +681,9 @@ final class KeyboardController: NSObject, NSApplicationDelegate {
                 root.addSubview(btn)
             }
         }
-        shortcutRow(editShortcuts, background: .systemIndigo, fontSize: 16)
+        shortcutRow(editShortcuts, background: .systemIndigo, fontSize: barFont)
         shortcutRow(terminalShortcuts, background: NSColor(white: 0.25, alpha: 1),
-                    fontSize: 16)
+                    fontSize: barFont)
 
         // —— 候选条：替你按选词数字键/翻页键（候选词本身在光标附近）——
         y -= candidateHeight
@@ -646,7 +696,7 @@ final class KeyboardController: NSObject, NSApplicationDelegate {
             let x = gap + CGFloat(index) * (candUnit + gap)
             let btn = makeButton(title: def.0,
                                  frame: NSRect(x: x, y: y, width: candUnit, height: candidateHeight - gap),
-                                 background: NSColor.systemTeal, foreground: .white, fontSize: 16)
+                                 background: NSColor.systemTeal, foreground: .white, fontSize: barFont)
             let code = def.1
             btn.onPress = { [weak self] in self?.sendKey(code) }
             root.addSubview(btn)
@@ -665,7 +715,7 @@ final class KeyboardController: NSObject, NSApplicationDelegate {
                     background: isModifier || def.action == "ime"
                         ? NSColor(white: 0.82, alpha: 1) : .white,
                     foreground: .black,
-                    fontSize: def.label.count > 3 ? 15 : 20)
+                    fontSize: def.label.count > 3 ? longKeyFont : keyFont)
                 btn.repeatable = def.repeatable
                 let captured = def
                 btn.onPress = { [weak self] in self?.handleKey(captured) }
@@ -679,9 +729,9 @@ final class KeyboardController: NSObject, NSApplicationDelegate {
 
         panel.contentView = root
         if docked, let screen = NSScreen.main {
-            // 停靠：贴可见区域底部、左对齐（宽度已占满可见宽度）。
+            // 停靠：贴可见区域底部居中（宽度受 785 上限约束，不占满整屏）。
             let v = screen.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: v.minX, y: v.minY))
+            panel.setFrameOrigin(NSPoint(x: v.midX - width / 2, y: v.minY))
         } else if let floatingOrigin {
             panel.setFrameOrigin(floatingOrigin)
         } else if let oldOrigin {
@@ -814,10 +864,20 @@ final class KeyboardController: NSObject, NSApplicationDelegate {
         NSLog("ShengVirtualKeyboard: capsule collapsed")
     }
 
+    /// 变小一档循环：1.00→0.90→0.83→0.80→0.70→回到 1.00。
+    /// 最大档就是旧最小档 785 宽，永远不会再变回旧大尺寸。
     private func toggleSize() {
-        scale = scale > 1.04 ? 1.0 : 1.08
+        let steps = Self.scaleSteps
+        let current = steps.firstIndex(of: scale)
+            ?? steps.firstIndex(of: Self.defaultScale) ?? 2
+        scale = steps[(current - 1 + steps.count) % steps.count]
         buildKeyboard()
         if shouldShowKeyboard { showKeyboard() }
+        let width = Int((Self.maxKeyboardWidth * scale).rounded())
+        setStatus("键盘大小 \(Int((scale * 100).rounded()))%，宽约 \(width)。"
+                  + (scale <= (steps.first ?? 0.70)
+                     ? "已是最小档，再点「变大」回到最大 785 宽。"
+                     : "再点「变小」继续缩小。"))
     }
 
     /// 停靠/悬浮切换：记住悬浮位置，两种形态下关闭按钮都在顶栏最右。
